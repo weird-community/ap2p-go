@@ -458,6 +458,83 @@ func TestParityRelayErrorFatalPauseAndWake(t *testing.T) {
 	}
 }
 
+func TestParityWakeCancelsStalledInFlightConnect(t *testing.T) {
+	relay := startParityRelay(t, "", false)
+	relayPort := relay.url[strings.LastIndex(relay.url, ":")+1 : strings.LastIndex(relay.url, "/")]
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var mu sync.Mutex
+	stall := false
+	var active []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			s := stall
+			active = append(active, c)
+			mu.Unlock()
+			if s {
+				continue
+			}
+			go func(client net.Conn) {
+				up, err := net.Dial("tcp", "127.0.0.1:"+relayPort)
+				if err != nil {
+					_ = client.Close()
+					return
+				}
+				mu.Lock()
+				active = append(active, up)
+				mu.Unlock()
+				go func() { _, _ = io.Copy(up, client); _ = up.Close() }()
+				_, _ = io.Copy(client, up)
+				_ = client.Close()
+			}(c)
+		}
+	}()
+	cfg, _ := NewNamespaceConfig("parity-go-stall", "", "")
+	sec, _ := GenerateRoomSecret()
+	room, err := ConnectRoom(context.Background(), RoomOptions{Config: cfg, Secret: sec, WsURL: "ws://" + ln.Addr().String() + "/ws"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = room.Close()
+		_ = sec.Close()
+		_ = cfg.Close()
+		mu.Lock()
+		for _, c := range active {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	}()
+	var st []RoomEvent
+	waitEvent(t, room.Events(), &st, func(e RoomEvent) bool { return e.Type == "connection_status" && e.Status != nil && e.Status.State == "joined" }, 5*time.Second)
+	mu.Lock()
+	stall = true
+	toClose := active
+	active = nil
+	mu.Unlock()
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	time.Sleep(900 * time.Millisecond)
+	mu.Lock()
+	stall = false
+	mu.Unlock()
+	t0 := time.Now()
+	room.Wake()
+	waitEvent(t, room.Events(), &st, func(e RoomEvent) bool { return e.Type == "connection_status" && e.Status != nil && e.Status.State == "joined" && e.Status.ActiveEndpoints == 1 }, 2500*time.Millisecond)
+	if time.Since(t0) >= 2500*time.Millisecond {
+		t.Fatalf("wake took too long: %v", time.Since(t0))
+	}
+}
+
 func TestParityMailboxSharedProviderReplayAndTurn(t *testing.T) {
 	type msgItem struct {
 		seq int
