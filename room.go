@@ -1,0 +1,1545 @@
+package ap2p
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+func isValidPeerID(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < 32; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isOnionURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return strings.Contains(strings.ToLower(raw), ".onion")
+	}
+	h := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	return strings.HasSuffix(h, ".onion")
+}
+
+const (
+	maxRosterPeers     = 4096
+	maxRoomDataEvents  = 512
+	maxRoomStateEvents = 4096
+	multiConnectSettle = 250 * time.Millisecond
+)
+
+func isRoomDataEvent(t string) bool {
+	return t == "message" || t == "binary" || t == "assembly_dropped" || t == "identity_revoked"
+}
+
+type RoomEndpoint struct {
+	WsURL        string
+	HostHeader   string
+	OriginHeader string
+	Proxy        *ProxyConfig
+}
+
+type RoomEvent struct {
+	Type        string
+	PeerID      string
+	Identity    *Fingerprint
+	Delegation  *PeerDelegationInfo
+	Root        *Fingerprint
+	Tombstone   json.RawMessage
+	Payload     json.RawMessage
+	Data        []byte
+	ID          string
+	Reason      string
+	AllowDirect bool
+	Epoch       string
+	Gen         uint64
+	PurgePrior  bool
+	Count       int
+}
+
+type CoverSchedule string
+
+const (
+	CoverScheduleSteady  CoverSchedule = "steady"
+	CoverSchedulePoisson CoverSchedule = "poisson"
+)
+
+type CoverTrafficOptions struct {
+	Enabled            *bool
+	Schedule           CoverSchedule
+	IntervalMs         uint64
+	JitterMs           *uint64
+	MinPadBytes        int
+	MaxPadBytes        int
+	MaxBytesPerSec     int
+	SuppressWhenActive *bool
+	ShapeRealTraffic   *bool
+}
+
+func BoolPtr(v bool) *bool      { return &v }
+func Uint64Ptr(v uint64) *uint64 { return &v }
+
+func (c *CoverTrafficOptions) toMap() map[string]any {
+	m := map[string]any{}
+	if c.Enabled != nil {
+		m["enabled"] = *c.Enabled
+	}
+	if c.Schedule != "" {
+		m["schedule"] = string(c.Schedule)
+	}
+	if c.IntervalMs > 0 {
+		m["interval_ms"] = c.IntervalMs
+	}
+	if c.JitterMs != nil {
+		m["jitter_ms"] = *c.JitterMs
+	}
+	if c.MinPadBytes > 0 {
+		m["min_pad_bytes"] = c.MinPadBytes
+	}
+	if c.MaxPadBytes > 0 {
+		m["max_pad_bytes"] = c.MaxPadBytes
+	}
+	if c.MaxBytesPerSec > 0 {
+		m["max_bytes_per_sec"] = c.MaxBytesPerSec
+	}
+	if c.SuppressWhenActive != nil {
+		m["suppress_when_active"] = *c.SuppressWhenActive
+	}
+	if c.ShapeRealTraffic != nil {
+		m["shape_real_traffic"] = *c.ShapeRealTraffic
+	}
+	return m
+}
+
+type RoomOptions struct {
+	WsURL             string
+	Endpoints         []RoomEndpoint
+	Config            *NamespaceConfig
+	Secret            *RoomSecret
+	PeerID            string
+	Identity          *HybridIdentity
+	IPPrivacy         IpPrivacyMode
+	HasTurnServers    bool
+	LimitsJSON        string
+	CoverTraffic      *CoverTrafficOptions
+	HostHeader        string
+	OriginHeader      string
+	Proxy             *ProxyConfig
+	AllowProxyWithRtc bool
+	RtcFactory        RtcFactory
+	AllowsDirect      func(peerID string, identity *Fingerprint) bool
+	Revocations       *RevocationStore
+	PinnedRoots       []string
+}
+
+func (o RoomOptions) resolveEndpoints() ([]RoomEndpoint, error) {
+	var out []RoomEndpoint
+	if len(o.Endpoints) > 0 {
+		multi := len(o.Endpoints) > 1
+		out = make([]RoomEndpoint, len(o.Endpoints))
+		for i, ep := range o.Endpoints {
+			if !multi && ep.HostHeader == "" {
+				ep.HostHeader = o.HostHeader
+			}
+			if ep.OriginHeader == "" {
+				ep.OriginHeader = o.OriginHeader
+			}
+			if ep.Proxy == nil {
+				ep.Proxy = o.Proxy
+			}
+			out[i] = ep
+		}
+	} else if o.WsURL != "" {
+		out = []RoomEndpoint{{
+			WsURL:        o.WsURL,
+			HostHeader:   o.HostHeader,
+			OriginHeader: o.OriginHeader,
+			Proxy:        o.Proxy,
+		}}
+	} else {
+		return nil, errors.New("at least one room endpoint is required")
+	}
+	anyProxy := false
+	for _, ep := range out {
+		if ep.Proxy != nil {
+			anyProxy = true
+			break
+		}
+	}
+	for _, ep := range out {
+		if strings.TrimSpace(ep.WsURL) == "" {
+			return nil, errors.New("room endpoint WsURL must not be empty")
+		}
+		if isOnionURL(ep.WsURL) && ep.Proxy == nil {
+			return nil, errors.New(".onion room endpoint requires a proxy")
+		}
+		if anyProxy && ep.Proxy == nil {
+			return nil, errors.New("cannot mix proxied and direct room endpoints")
+		}
+	}
+	return out, nil
+}
+
+type Room struct {
+	RoomID          string
+	PeerID          string
+	PubsubTopic     string
+	cfg                   *NamespaceConfig
+	revocations           *RevocationStore
+	lastRevGen            uint64
+	cachedRevocationsJSON string
+	hasCachedRevocations  bool
+	mu                    sync.Mutex
+	feedMu                sync.Mutex
+	handle                uint32
+	tickInterval          time.Duration
+	openSockets           map[int]*wsClient
+	endpointRosters       map[int][]string
+	pendingInitial        int
+	rtcFactory            RtcFactory
+	allowsDirect          func(string, *Fingerprint) bool
+	peers                 map[string]RtcPeerAdapter
+	events                chan RoomEvent
+	eventMu               sync.Mutex
+	eventCond             *sync.Cond
+	eventQueue            []RoomEvent
+	eventDataCnt          int
+	eventStateCnt         int
+	eventDropped          int
+	eventClosed           bool
+	rtcIn                 chan map[string]any
+	done                  chan struct{}
+	cancelDial            context.CancelFunc
+	closed                bool
+	wsClosedEmitted       bool
+}
+
+func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
+	privacy := opts.IPPrivacy
+	if privacy == "" {
+		privacy = IpPrivacyTrustedDirect
+	}
+	endpoints, err := opts.resolveEndpoints()
+	if err != nil {
+		return nil, err
+	}
+	for _, ep := range endpoints {
+		if ep.Proxy != nil && privacy != IpPrivacyWsOnly && !opts.AllowProxyWithRtc {
+			return nil, errors.New("proxy requires IpPrivacyWsOnly unless AllowProxyWithRtc is explicitly true")
+		}
+		if ep.Proxy != nil && strings.TrimSpace(ep.Proxy.URL) == "" {
+			return nil, errors.New("proxy URL must not be empty")
+		}
+	}
+	ch, err := opts.Config.getHandle()
+	if err != nil {
+		return nil, err
+	}
+	sh, err := opts.Secret.getHandle()
+	if err != nil {
+		return nil, err
+	}
+	pid := opts.PeerID
+	if pid == "" {
+		pid, err = GeneratePeerID()
+		if err != nil {
+			return nil, err
+		}
+	}
+	args := map[string]any{
+		"config":           ch,
+		"secret":           sh,
+		"self_peer_id":     pid,
+		"ip_privacy":       string(privacy),
+		"has_turn_servers": opts.HasTurnServers,
+		"now_ms":           uint64(time.Now().UnixMilli()),
+	}
+	if opts.Identity != nil {
+		if opts.Revocations != nil {
+			if certJSON, err := opts.Identity.DelegationJSON(); err == nil && certJSON != "" {
+				if rev, _ := opts.Revocations.IsCertRevokedJSON(opts.Config, certJSON); rev {
+					return nil, errors.New("local delegated identity is revoked")
+				}
+			}
+		}
+		ih, err := opts.Identity.getHandle()
+		if err != nil {
+			return nil, err
+		}
+		args["identity"] = ih
+	}
+	if opts.LimitsJSON != "" || opts.CoverTraffic != nil {
+		merged := map[string]any{}
+		if opts.LimitsJSON != "" {
+			dec := json.NewDecoder(strings.NewReader(opts.LimitsJSON))
+			dec.UseNumber()
+			if err := dec.Decode(&merged); err != nil {
+				return nil, err
+			}
+			if merged == nil {
+				return nil, errors.New("limits_json must be a JSON object")
+			}
+			if err := dec.Decode(&struct{}{}); err != io.EOF {
+				return nil, errors.New("limits_json must be a JSON object")
+			}
+		}
+		if opts.CoverTraffic != nil {
+			existing, ok := merged["cover_traffic"].(map[string]any)
+			if !ok || existing == nil {
+				existing = map[string]any{}
+			}
+			for k, v := range opts.CoverTraffic.toMap() {
+				existing[k] = v
+			}
+			if _, hasEnabled := existing["enabled"]; !hasEnabled {
+				existing["enabled"] = true
+			}
+			merged["cover_traffic"] = existing
+		}
+		raw, err := json.Marshal(merged)
+		if err != nil {
+			return nil, err
+		}
+		args["limits_json"] = string(raw)
+	}
+	h, err := invokeHandle("room_new", args, true)
+	if err != nil {
+		return nil, err
+	}
+	infoRaw, err := invoke("room_info", map[string]any{"handle": h}, false)
+	if err != nil {
+		freeHandle(h)
+		return nil, err
+	}
+	var info struct {
+		RoomID            string `json:"room_id"`
+		PubsubTopic       string `json:"pubsub_topic"`
+		SelfPeerID        string `json:"self_peer_id"`
+		RecommendedTickMs uint64 `json:"recommended_tick_ms"`
+	}
+	if err := json.Unmarshal(infoRaw, &info); err != nil {
+		freeHandle(h)
+		return nil, err
+	}
+	tickMs := info.RecommendedTickMs
+	if tickMs < 50 {
+		tickMs = 500
+	}
+	allowsFn := opts.AllowsDirect
+	if allowsFn == nil {
+		allowsFn = func(string, *Fingerprint) bool { return false }
+	}
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	r := &Room{
+		RoomID:          info.RoomID,
+		PeerID:          info.SelfPeerID,
+		PubsubTopic:     info.PubsubTopic,
+		cfg:             opts.Config,
+		revocations:     opts.Revocations,
+		handle:          h,
+		tickInterval:    time.Duration(tickMs) * time.Millisecond,
+		openSockets:     make(map[int]*wsClient),
+		endpointRosters: make(map[int][]string),
+		pendingInitial:  len(endpoints),
+		rtcFactory:      opts.RtcFactory,
+		allowsDirect:    allowsFn,
+		peers:           make(map[string]RtcPeerAdapter),
+		events:          make(chan RoomEvent, 256),
+		rtcIn:           make(chan map[string]any, 4096),
+		done:            make(chan struct{}),
+		cancelDial:      cancelDial,
+	}
+	r.eventCond = sync.NewCond(&r.eventMu)
+	if opts.Revocations != nil {
+		if opts.Identity != nil {
+			if fp, err := opts.Identity.EffectiveFingerprint(); err == nil {
+				_ = opts.Revocations.ObserveRoot(fp.Hex)
+			}
+		}
+		for _, rootHex := range opts.PinnedRoots {
+			if err := opts.Revocations.PinRoot(rootHex); err != nil {
+				_ = r.Close()
+				return nil, err
+			}
+		}
+		rh, err := opts.Revocations.getHandle()
+		if err != nil {
+			_ = r.Close()
+			return nil, err
+		}
+		if _, err := invoke("room_import_revocations_store", map[string]any{
+			"handle":      h,
+			"now_ms":      uint64(max(0, time.Now().UnixMilli())),
+			"revocations": rh,
+		}, true); err != nil {
+			_ = r.Close()
+			return nil, err
+		}
+		if opts.Identity != nil {
+			_, _ = invoke("room_export_revocations_into", map[string]any{
+				"handle":      h,
+				"revocations": rh,
+			}, false)
+		}
+		r.lastRevGen, _ = opts.Revocations.Generation()
+	}
+	for _, rootHex := range opts.PinnedRoots {
+		if _, err := invoke("room_pin_root", map[string]any{
+			"handle":      h,
+			"root_fp_hex": rootHex,
+		}, false); err != nil {
+			_ = r.Close()
+			return nil, err
+		}
+	}
+
+	type dialOutcome struct {
+		idx int
+		ws  *wsClient
+		err error
+	}
+	outcomes := make(chan dialOutcome, len(endpoints))
+	joinBytes, _ := json.Marshal(map[string]any{"t": "join", "room": r.RoomID, "peer": r.PeerID})
+
+	for idx, ep := range endpoints {
+		go func(i int, e RoomEndpoint) {
+			ws, err := dialWS(dialCtx, e.WsURL, e.HostHeader, e.OriginHeader, e.Proxy)
+			if err == nil {
+				r.mu.Lock()
+				closed := r.closed
+				r.mu.Unlock()
+				if closed {
+					_ = ws.Close()
+					err = errors.New("room closed")
+				} else if sendErr := ws.SendText(string(joinBytes)); sendErr != nil {
+					_ = ws.Close()
+					err = sendErr
+				}
+			}
+			outcomes <- dialOutcome{idx: i, ws: ws, err: err}
+		}(idx, ep)
+	}
+
+	total := len(endpoints)
+	settled := 0
+	var lastErr error
+	var settleTimer *time.Timer
+	var settleCh <-chan time.Time
+
+	for settled < total {
+		select {
+		case res := <-outcomes:
+			settled++
+			r.mu.Lock()
+			if r.pendingInitial > 0 {
+				r.pendingInitial--
+			}
+			if res.err == nil {
+				r.openSockets[res.idx] = res.ws
+			} else {
+				lastErr = res.err
+			}
+			openCount := len(r.openSockets)
+			r.mu.Unlock()
+			if res.err == nil {
+				go r.readLoop(res.idx, res.ws)
+				if total > 1 && openCount > 0 && settleTimer == nil && settled < total {
+					settleTimer = time.NewTimer(multiConnectSettle)
+					settleCh = settleTimer.C
+				}
+			}
+		case <-settleCh:
+			settled = total
+		}
+	}
+	if settleTimer != nil {
+		settleTimer.Stop()
+	}
+
+	r.mu.Lock()
+	openCount := len(r.openSockets)
+	r.mu.Unlock()
+	if openCount == 0 {
+		_ = r.Close()
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("all room endpoints failed")
+	}
+
+	// Drain any late initial dial outcomes in the background so they join smoothly.
+	go func() {
+		for {
+			r.mu.Lock()
+			rem := r.pendingInitial
+			closed := r.closed
+			r.mu.Unlock()
+			if rem == 0 || closed {
+				return
+			}
+			select {
+			case <-r.done:
+				return
+			case res := <-outcomes:
+				r.mu.Lock()
+				if r.pendingInitial > 0 {
+					r.pendingInitial--
+				}
+				if r.closed {
+					r.mu.Unlock()
+					if res.ws != nil {
+						_ = res.ws.Close()
+					}
+					return
+				}
+				if res.err == nil {
+					r.openSockets[res.idx] = res.ws
+					r.mu.Unlock()
+					go r.readLoop(res.idx, res.ws)
+				} else {
+					shouldClose := len(r.openSockets) == 0 && r.pendingInitial == 0 && !r.wsClosedEmitted
+					if shouldClose {
+						r.wsClosedEmitted = true
+					}
+					r.mu.Unlock()
+					if shouldClose {
+						r.emit(RoomEvent{Type: "ws_closed"})
+					}
+				}
+			}
+		}
+	}()
+
+	go func() {
+		for {
+			select {
+			case <-r.done:
+				return
+			case m := <-r.rtcIn:
+				r.feed(m)
+			}
+		}
+	}()
+	go r.eventLoop()
+	r.feed(map[string]any{"type": "timer_tick"})
+	go r.tickLoop()
+	return r, nil
+}
+
+func (r *Room) Events() <-chan RoomEvent { return r.events }
+
+func (r *Room) emit(ev RoomEvent) {
+	r.eventMu.Lock()
+	if r.eventClosed {
+		r.eventMu.Unlock()
+		return
+	}
+	if isRoomDataEvent(ev.Type) {
+		if r.eventDataCnt >= maxRoomDataEvents {
+			r.eventDropped++
+			r.eventMu.Unlock()
+			return
+		}
+		if r.eventDropped > 0 {
+			c := r.eventDropped
+			r.eventDropped = 0
+			r.eventQueue = append(r.eventQueue, RoomEvent{Type: "events_dropped", Count: c})
+		}
+		r.eventQueue = append(r.eventQueue, ev)
+		r.eventDataCnt++
+	} else {
+		if r.eventDropped > 0 {
+			c := r.eventDropped
+			r.eventDropped = 0
+			r.eventQueue = append(r.eventQueue, RoomEvent{Type: "events_dropped", Count: c})
+		}
+		if r.eventStateCnt >= maxRoomStateEvents && len(r.eventQueue) > 0 {
+			old := r.eventQueue[0]
+			r.eventQueue = r.eventQueue[1:]
+			if isRoomDataEvent(old.Type) {
+				r.eventDataCnt--
+				r.eventDropped++
+			} else if old.Type == "events_dropped" {
+				r.eventDropped += old.Count
+			} else {
+				r.eventStateCnt--
+				r.eventDropped++
+			}
+		}
+		r.eventQueue = append(r.eventQueue, ev)
+		r.eventStateCnt++
+	}
+	r.eventCond.Signal()
+	r.eventMu.Unlock()
+}
+
+func (r *Room) eventLoop() {
+	for {
+		r.eventMu.Lock()
+		for len(r.eventQueue) == 0 && r.eventDropped == 0 && !r.eventClosed {
+			r.eventCond.Wait()
+		}
+		if len(r.eventQueue) == 0 && r.eventDropped == 0 && r.eventClosed {
+			r.eventMu.Unlock()
+			return
+		}
+		var ev RoomEvent
+		if len(r.eventQueue) > 0 {
+			ev = r.eventQueue[0]
+			r.eventQueue = r.eventQueue[1:]
+			if isRoomDataEvent(ev.Type) {
+				r.eventDataCnt--
+			} else if ev.Type != "events_dropped" {
+				r.eventStateCnt--
+			}
+		} else {
+			ev = RoomEvent{Type: "events_dropped", Count: r.eventDropped}
+			r.eventDropped = 0
+		}
+		r.eventMu.Unlock()
+		select {
+		case r.events <- ev:
+		case <-r.done:
+			return
+		}
+	}
+}
+
+func (r *Room) unionRosterLocked() []string {
+	keys := make([]int, 0, len(r.endpointRosters))
+	maxLen := 0
+	for k, list := range r.endpointRosters {
+		keys = append(keys, k)
+		if len(list) > maxLen {
+			maxLen = len(list)
+		}
+	}
+	sort.Ints(keys)
+	seen := map[string]struct{}{r.PeerID: {}}
+	out := make([]string, 0)
+	for pos := 0; pos < maxLen; pos++ {
+		for _, k := range keys {
+			list := r.endpointRosters[k]
+			if pos >= len(list) {
+				continue
+			}
+			p := list[pos]
+			if !isValidPeerID(p) {
+				continue
+			}
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			out = append(out, p)
+			if len(out) >= maxRosterPeers {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func (r *Room) handleEndpointClosed(idx int) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	ws := r.openSockets[idx]
+	delete(r.openSockets, idx)
+	_, hadRoster := r.endpointRosters[idx]
+	if hadRoster {
+		delete(r.endpointRosters, idx)
+	}
+	allDown := len(r.openSockets) == 0 && r.pendingInitial == 0 && !r.wsClosedEmitted
+	if allDown {
+		r.wsClosedEmitted = true
+	}
+	r.mu.Unlock()
+	if ws != nil {
+		_ = ws.Close()
+	}
+	if hadRoster {
+		r.syncRoster()
+	}
+	if allDown {
+		r.emit(RoomEvent{Type: "ws_closed"})
+	}
+}
+
+func (r *Room) readLoop(idx int, ws *wsClient) {
+	for {
+		text, err := ws.ReadText()
+		if err != nil {
+			r.handleEndpointClosed(idx)
+			return
+		}
+		r.handleWsText(idx, text)
+	}
+}
+
+func (r *Room) tickLoop() {
+	interval := r.tickInterval
+	if interval < 50*time.Millisecond {
+		interval = 500 * time.Millisecond
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	lastPing := time.Now()
+	for {
+		select {
+		case <-r.done:
+			return
+		case <-t.C:
+			if r.revocations != nil {
+				if gen, err := r.revocations.Generation(); err == nil {
+					r.mu.Lock()
+					changed := gen != r.lastRevGen
+					h := r.handle
+					r.mu.Unlock()
+					if changed && h != 0 {
+						if rh, err := r.revocations.getHandle(); err == nil {
+							var deferred []func()
+							var events []RoomEvent
+							var checks []verifiedCheck
+							r.feedMu.Lock()
+							if raw, err := invoke("room_sync_from_revocations", map[string]any{
+								"handle":      h,
+								"now_ms":      uint64(max(0, time.Now().UnixMilli())),
+								"revocations": rh,
+							}, true); err == nil {
+								r.mu.Lock()
+								r.lastRevGen = gen
+								r.mu.Unlock()
+								r.dispatchCmdsLocked(raw, &deferred, &events, &checks)
+							}
+							r.feedMu.Unlock()
+							for _, fn := range deferred {
+								fn()
+							}
+							for _, ev := range events {
+								r.emit(ev)
+							}
+							for _, vc := range checks {
+								if r.allowsDirect(vc.peerID, vc.identity) {
+									r.SetPeerDirectTrust(vc.peerID, true)
+								}
+							}
+						}
+					}
+				}
+			}
+			r.feed(map[string]any{"type": "timer_tick"})
+			if time.Since(lastPing) >= 20*time.Second {
+				lastPing = time.Now()
+				r.mu.Lock()
+				socks := make(map[int]*wsClient, len(r.openSockets))
+				for k, v := range r.openSockets {
+					socks[k] = v
+				}
+				r.mu.Unlock()
+				for idx, ws := range socks {
+					if err := ws.SendText(`{"t":"ping"}`); err != nil {
+						r.handleEndpointClosed(idx)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (r *Room) handleWsText(idx int, raw string) {
+	var msg map[string]any
+	if json.Unmarshal([]byte(raw), &msg) != nil {
+		return
+	}
+	t, _ := msg["t"].(string)
+	switch t {
+	case "peers":
+		arr, _ := msg["peers"].([]any)
+		peers := make([]string, 0, len(arr))
+		for _, v := range arr {
+			if len(peers) >= maxRosterPeers {
+				break
+			}
+			if s, ok := v.(string); ok && s != r.PeerID && isValidPeerID(s) {
+				peers = append(peers, s)
+			}
+		}
+		r.mu.Lock()
+		if r.closed || r.endpointRosters == nil {
+			r.mu.Unlock()
+			return
+		}
+		r.endpointRosters[idx] = peers
+		r.mu.Unlock()
+		r.syncRoster()
+	case "peer-joined":
+		p, _ := msg["peer"].(string)
+		if p == "" || p == r.PeerID || !isValidPeerID(p) {
+			return
+		}
+		r.mu.Lock()
+		if r.closed || r.endpointRosters == nil {
+			r.mu.Unlock()
+			return
+		}
+		list := r.endpointRosters[idx]
+		found := false
+		for _, x := range list {
+			if x == p {
+				found = true
+				break
+			}
+		}
+		if !found && len(list) < maxRosterPeers {
+			r.endpointRosters[idx] = append(list, p)
+		}
+		r.mu.Unlock()
+		r.syncRoster()
+	case "peer-left":
+		p, _ := msg["peer"].(string)
+		r.mu.Lock()
+		if r.closed || r.endpointRosters == nil {
+			r.mu.Unlock()
+			return
+		}
+		list := r.endpointRosters[idx]
+		next := make([]string, 0, len(list))
+		for _, x := range list {
+			if x != p {
+				next = append(next, x)
+			}
+		}
+		r.endpointRosters[idx] = next
+		r.mu.Unlock()
+		r.syncRoster()
+	case "signal":
+		from, _ := msg["from"].(string)
+		if from == "" {
+			return
+		}
+		plStr, ok := msg["payload"].(string)
+		if !ok {
+			b, _ := json.Marshal(msg["payload"])
+			plStr = string(b)
+		}
+		r.feed(map[string]any{"type": "ws_signal", "from": from, "payload": plStr})
+	}
+}
+
+type verifiedCheck struct {
+	peerID   string
+	identity *Fingerprint
+}
+
+func (r *Room) syncRoster() {
+	var deferred []func()
+	var events []RoomEvent
+	var checks []verifiedCheck
+	r.feedMu.Lock()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		r.feedMu.Unlock()
+		return
+	}
+	cp := r.unionRosterLocked()
+	r.mu.Unlock()
+	r.feedLocked(map[string]any{"type": "roster_update", "peers": cp}, &deferred, &events, &checks)
+	r.feedMu.Unlock()
+	for _, fn := range deferred {
+		fn()
+	}
+	for _, ev := range events {
+		r.emit(ev)
+	}
+	for _, vc := range checks {
+		if r.allowsDirect(vc.peerID, vc.identity) {
+			r.SetPeerDirectTrust(vc.peerID, true)
+		}
+	}
+}
+
+func (r *Room) feedChecked(input map[string]any) error {
+	var deferred []func()
+	var events []RoomEvent
+	var checks []verifiedCheck
+	r.feedMu.Lock()
+	err := r.feedLocked(input, &deferred, &events, &checks)
+	r.feedMu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, fn := range deferred {
+		fn()
+	}
+	for _, ev := range events {
+		r.emit(ev)
+	}
+	for _, vc := range checks {
+		if r.allowsDirect(vc.peerID, vc.identity) {
+			r.SetPeerDirectTrust(vc.peerID, true)
+		}
+	}
+	return nil
+}
+
+func (r *Room) feed(input map[string]any) {
+	_ = r.feedChecked(input)
+}
+
+func (r *Room) feedLocked(input map[string]any, deferred *[]func(), events *[]RoomEvent, checks *[]verifiedCheck) error {
+	r.mu.Lock()
+	if r.closed || r.handle == 0 {
+		r.mu.Unlock()
+		return errors.New("room closed")
+	}
+	h := r.handle
+	r.mu.Unlock()
+
+	inBytes, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	raw, err := invoke("room_handle_input", map[string]any{
+		"handle":     h,
+		"now_ms":     uint64(max(0, time.Now().UnixMilli())),
+		"input_json": string(inBytes),
+	}, true)
+	if err != nil {
+		return err
+	}
+	r.dispatchCmdsLocked(raw, deferred, events, checks)
+	return nil
+}
+
+func (r *Room) dispatchCmdsLocked(raw json.RawMessage, deferred *[]func(), events *[]RoomEvent, checks *[]verifiedCheck) {
+	var cmds []struct {
+		Type          string          `json:"type"`
+		To            string          `json:"to"`
+		From          string          `json:"from"`
+		PeerID        string          `json:"peer_id"`
+		Payload       json.RawMessage `json:"payload"`
+		Text          string          `json:"text"`
+		DataB64       string          `json:"data_b64"`
+		ChannelLabel  string          `json:"channel_label"`
+		RelayOnly     bool            `json:"relay_only"`
+		IceRestart    bool            `json:"ice_restart"`
+		RemoteSdp     string          `json:"remote_sdp"`
+		Candidate     *string         `json:"candidate"`
+		SdpMid        *string             `json:"sdp_mid"`
+		SdpMLineIndex *uint32             `json:"sdp_mline_index"`
+		Identity      *Fingerprint        `json:"identity"`
+		Delegation    *PeerDelegationInfo `json:"delegation"`
+		Root          *Fingerprint        `json:"root"`
+		Tombstone     json.RawMessage     `json:"tombstone"`
+		ID            string              `json:"id"`
+		Reason        string          `json:"reason"`
+		AllowDirect   bool            `json:"allow_direct"`
+		Epoch         string          `json:"epoch"`
+		Gen           uint64          `json:"gen"`
+		PurgePrior    bool            `json:"purge_prior"`
+	}
+	if json.Unmarshal(raw, &cmds) != nil {
+		return
+	}
+
+	for _, cmd := range cmds {
+		switch cmd.Type {
+		case "send_ws_signal":
+			var plStr string
+			_ = json.Unmarshal(cmd.Payload, &plStr)
+			var pv any = plStr
+			var parsed any
+			if json.Unmarshal([]byte(plStr), &parsed) == nil {
+				pv = parsed
+			}
+			frame, _ := json.Marshal(map[string]any{"t": "signal", "to": cmd.To, "payload": pv})
+			frameStr := string(frame)
+			r.mu.Lock()
+			socks := make(map[int]*wsClient, len(r.openSockets))
+			for idx, ws := range r.openSockets {
+				socks[idx] = ws
+			}
+			r.mu.Unlock()
+			// Defer socket writes outside feedMu so a stalled operator cannot freeze the engine.
+			*deferred = append(*deferred, func() {
+				var dead []int
+				for idx, ws := range socks {
+					if err := ws.SendText(frameStr); err != nil {
+						dead = append(dead, idx)
+					}
+				}
+				for _, idx := range dead {
+					go r.handleEndpointClosed(idx)
+				}
+			})
+		case "send_dc_text":
+			r.mu.Lock()
+			a := r.peers[cmd.To]
+			r.mu.Unlock()
+			if a != nil {
+				txt := cmd.Text
+				*deferred = append(*deferred, func() { a.SendText(txt) })
+			}
+		case "send_dc_binary":
+			r.mu.Lock()
+			a := r.peers[cmd.To]
+			r.mu.Unlock()
+			if a != nil {
+				if data, err := unb64(cmd.DataB64); err == nil {
+					*deferred = append(*deferred, func() { a.SendBinary(data) })
+				}
+			}
+		case "create_peer_connection":
+			if r.rtcFactory == nil {
+				continue
+			}
+			remote := cmd.PeerID
+			enqueue := func(m map[string]any) {
+				select {
+				case r.rtcIn <- m:
+				case <-r.done:
+				}
+			}
+			cbs := RtcCallbacks{
+				OnLocalOffer: func(sdp string) {
+					enqueue(map[string]any{"type": "local_offer", "peer_id": remote, "sdp": sdp})
+				},
+				OnLocalAnswer: func(sdp string) {
+					enqueue(map[string]any{"type": "local_answer", "peer_id": remote, "sdp": sdp})
+				},
+				OnLocalIceCandidate: func(c *IceCandidatePayload) {
+					m := map[string]any{"type": "local_ice_candidate", "peer_id": remote}
+					if c != nil {
+						m["candidate"] = c.Candidate
+						if c.SdpMid != nil {
+							m["sdp_mid"] = *c.SdpMid
+						}
+						if c.SdpMLineIndex != nil {
+							m["sdp_mline_index"] = *c.SdpMLineIndex
+						}
+					} else {
+						m["candidate"] = nil
+					}
+					enqueue(m)
+				},
+				OnDcOpen: func() {
+					enqueue(map[string]any{"type": "dc_open", "peer_id": remote})
+				},
+				OnDcClosed: func() {
+					enqueue(map[string]any{"type": "dc_closed", "peer_id": remote})
+				},
+				OnDcText: func(text string) {
+					enqueue(map[string]any{"type": "dc_text", "from": remote, "text": text})
+				},
+				OnDcBinary: func(data []byte) {
+					enqueue(map[string]any{"type": "dc_binary", "from": remote, "data_b64": b64(data)})
+				},
+			}
+			adapter := r.rtcFactory(remote, cmd.ChannelLabel, cmd.RelayOnly, cmd.IceRestart, cbs)
+			r.mu.Lock()
+			if r.closed || r.peers == nil {
+				r.mu.Unlock()
+				if adapter != nil {
+					*deferred = append(*deferred, func() { adapter.Close() })
+				}
+				continue
+			}
+			r.peers[remote] = adapter
+			r.mu.Unlock()
+		case "create_offer":
+			r.mu.Lock()
+			a := r.peers[cmd.PeerID]
+			r.mu.Unlock()
+			if a != nil {
+				*deferred = append(*deferred, func() { a.CreateOffer() })
+			}
+		case "create_answer":
+			r.mu.Lock()
+			a := r.peers[cmd.PeerID]
+			r.mu.Unlock()
+			if a != nil {
+				sdp := cmd.RemoteSdp
+				*deferred = append(*deferred, func() { a.CreateAnswer(sdp) })
+			}
+		case "set_remote_answer":
+			r.mu.Lock()
+			a := r.peers[cmd.PeerID]
+			r.mu.Unlock()
+			if a != nil {
+				sdp := cmd.RemoteSdp
+				*deferred = append(*deferred, func() { a.SetRemoteAnswer(sdp) })
+			}
+		case "add_ice_candidate":
+			r.mu.Lock()
+			a := r.peers[cmd.PeerID]
+			r.mu.Unlock()
+			if a != nil {
+				var cand *IceCandidatePayload
+				if cmd.Candidate != nil {
+					cand = &IceCandidatePayload{
+						Candidate:     *cmd.Candidate,
+						SdpMid:        cmd.SdpMid,
+						SdpMLineIndex: cmd.SdpMLineIndex,
+					}
+				}
+				*deferred = append(*deferred, func() { a.AddIceCandidate(cand) })
+			}
+		case "close_peer_connection":
+			r.mu.Lock()
+			a := r.peers[cmd.PeerID]
+			delete(r.peers, cmd.PeerID)
+			r.mu.Unlock()
+			if a != nil {
+				*deferred = append(*deferred, func() { a.Close() })
+			}
+		case "emit_peer_verified":
+			if r.revocations != nil && cmd.Identity != nil {
+				r.exportRevocationsMirror()
+			}
+			*events = append(*events, RoomEvent{Type: "peer_verified", PeerID: cmd.PeerID, Identity: cmd.Identity, Delegation: cmd.Delegation})
+			*checks = append(*checks, verifiedCheck{peerID: cmd.PeerID, identity: cmd.Identity})
+		case "emit_identity_revoked":
+			if r.revocations != nil {
+				r.exportRevocationsMirror()
+			}
+			*events = append(*events, RoomEvent{Type: "identity_revoked", Root: cmd.Root, Tombstone: cmd.Tombstone})
+		case "emit_self_delegation_invalid":
+			*events = append(*events, RoomEvent{Type: "self_delegation_invalid", Reason: cmd.Reason})
+		case "emit_peer_left":
+			*events = append(*events, RoomEvent{Type: "peer_left", PeerID: cmd.PeerID})
+		case "emit_message":
+			*events = append(*events, RoomEvent{Type: "message", PeerID: cmd.From, Payload: cmd.Payload})
+		case "emit_binary":
+			if data, err := unb64(cmd.DataB64); err == nil {
+				*events = append(*events, RoomEvent{Type: "binary", PeerID: cmd.From, Data: data})
+			}
+		case "emit_assembly_dropped":
+			*events = append(*events, RoomEvent{Type: "assembly_dropped", PeerID: cmd.From, ID: cmd.ID, Reason: cmd.Reason})
+		case "emit_direct_policy_changed":
+			*events = append(*events, RoomEvent{Type: "direct_policy_changed", PeerID: cmd.PeerID, AllowDirect: cmd.AllowDirect})
+		case "emit_media_epoch_changed":
+			*events = append(*events, RoomEvent{Type: "media_epoch_changed", PeerID: cmd.PeerID, Epoch: cmd.Epoch, Gen: cmd.Gen, PurgePrior: cmd.PurgePrior})
+		case "emit_media_signal":
+			*events = append(*events, RoomEvent{Type: "media_signal", PeerID: cmd.From, Payload: cmd.Payload})
+		}
+	}
+}
+
+func (r *Room) SelfDelegationUsable() bool {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return false
+	}
+	raw, err := invoke("room_self_delegation_usable", map[string]any{
+		"handle": h,
+		"now_ms": uint64(time.Now().UnixMilli()),
+	}, false)
+	if err != nil {
+		return false
+	}
+	var out bool
+	return json.Unmarshal(raw, &out) == nil && out
+}
+
+func (r *Room) SendJSON(payload any) error {
+	if !r.SelfDelegationUsable() {
+		r.feed(map[string]any{"type": "send_json", "payload": payload})
+		return errors.New("local delegated identity expired or revoked")
+	}
+	r.feed(map[string]any{"type": "send_json", "payload": payload})
+	return nil
+}
+
+func (r *Room) SendBinary(data []byte) error {
+	if !r.SelfDelegationUsable() {
+		r.feed(map[string]any{"type": "send_binary", "data_b64": b64(data)})
+		return errors.New("local delegated identity expired or revoked")
+	}
+	r.feed(map[string]any{"type": "send_binary", "data_b64": b64(data)})
+	return nil
+}
+
+func (r *Room) SetPeerDirectTrust(peerID string, trusted bool) {
+	r.feed(map[string]any{"type": "set_peer_direct_trust", "peer_id": peerID, "trusted": trusted})
+}
+
+func (r *Room) exportRevocationsMirror() {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 || r.revocations == nil {
+		return
+	}
+	rh, err := r.revocations.getHandle()
+	if err != nil {
+		return
+	}
+	_, _ = invoke("room_export_revocations_into", map[string]any{
+		"handle":      h,
+		"revocations": rh,
+	}, false)
+}
+
+func (r *Room) SendRevocationJSON(tombstoneJSON string) error {
+	return r.feedChecked(map[string]any{"type": "send_revocation", "tombstone": json.RawMessage(tombstoneJSON)})
+}
+
+func (r *Room) IngestRevocationJSON(tombstoneJSON string) error {
+	return r.feedChecked(map[string]any{"type": "ingest_revocation", "tombstone": json.RawMessage(tombstoneJSON)})
+}
+
+func (r *Room) PinRoot(rootFpHex string) error {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return errors.New("room closed")
+	}
+	if _, err := invoke("room_pin_root", map[string]any{
+		"handle":      h,
+		"root_fp_hex": rootFpHex,
+	}, false); err != nil {
+		return err
+	}
+	if r.revocations != nil {
+		_ = r.revocations.PinRoot(rootFpHex)
+	}
+	return nil
+}
+
+func (r *Room) RevocationsJSON() (string, error) {
+	r.mu.Lock()
+	h := r.handle
+	closed := r.closed
+	cached := r.cachedRevocationsJSON
+	hasCached := r.hasCachedRevocations
+	r.mu.Unlock()
+	if closed || h == 0 {
+		if hasCached {
+			return cached, nil
+		}
+		return "", errors.New("room closed")
+	}
+	raw, err := invoke("room_revocations_json", map[string]any{"handle": h}, false)
+	if err != nil {
+		return "", err
+	}
+	var out string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+func (r *Room) PeerDelegation(peerID string) *PeerDelegationInfo {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return nil
+	}
+	raw, err := invoke("room_peer_delegation", map[string]any{"handle": h, "peer_id": peerID}, false)
+	if err != nil || string(raw) == "null" {
+		return nil
+	}
+	var info PeerDelegationInfo
+	if json.Unmarshal(raw, &info) != nil {
+		return nil
+	}
+	return &info
+}
+
+func (r *Room) VerifiedPeers() []string {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return nil
+	}
+	raw, err := invoke("room_verified_peers", map[string]any{"handle": h}, false)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func (r *Room) PeerAllowDirect(peerID string) bool {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return false
+	}
+	raw, err := invoke("room_peer_allow_direct", map[string]any{"handle": h, "peer_id": peerID}, false)
+	if err != nil {
+		return false
+	}
+	var out bool
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func (r *Room) dispatchRaw(raw json.RawMessage) {
+	var deferred []func()
+	var events []RoomEvent
+	var checks []verifiedCheck
+	r.feedMu.Lock()
+	r.dispatchCmdsLocked(raw, &deferred, &events, &checks)
+	r.feedMu.Unlock()
+	for _, fn := range deferred {
+		fn()
+	}
+	for _, ev := range events {
+		r.emit(ev)
+	}
+	for _, vc := range checks {
+		if r.allowsDirect(vc.peerID, vc.identity) {
+			r.SetPeerDirectTrust(vc.peerID, true)
+		}
+	}
+}
+
+func (r *Room) runMediaCmdLocked(op string, args map[string]any, needEntropy bool) error {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return errors.New("room closed")
+	}
+	args["handle"] = h
+	args["now_ms"] = uint64(time.Now().UnixMilli())
+	var deferred []func()
+	var events []RoomEvent
+	var checks []verifiedCheck
+	r.feedMu.Lock()
+	raw, err := invoke(op, args, needEntropy)
+	if err == nil {
+		r.dispatchCmdsLocked(raw, &deferred, &events, &checks)
+	}
+	r.feedMu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, fn := range deferred {
+		fn()
+	}
+	for _, ev := range events {
+		r.emit(ev)
+	}
+	for _, vc := range checks {
+		if r.allowsDirect(vc.peerID, vc.identity) {
+			r.SetPeerDirectTrust(vc.peerID, true)
+		}
+	}
+	return nil
+}
+
+func (r *Room) EnableMedia(enabled bool) error {
+	return r.runMediaCmdLocked("room_enable_media", map[string]any{
+		"enabled": enabled,
+	}, true)
+}
+
+func (r *Room) MediaEnabled() bool {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return false
+	}
+	raw, err := invoke("room_media_enabled", map[string]any{"handle": h}, false)
+	if err != nil {
+		return false
+	}
+	var out bool
+	return json.Unmarshal(raw, &out) == nil && out
+}
+
+func (r *Room) RotateMediaEpoch() error {
+	return r.runMediaCmdLocked("room_rotate_media_epoch", map[string]any{}, true)
+}
+
+func (r *Room) SendMediaSignal(to string, payload any) error {
+	return r.runMediaCmdLocked("room_send_media_signal", map[string]any{
+		"to":      to,
+		"payload": payload,
+	}, false)
+}
+
+func (r *Room) OutboundMediaKey() (*MediaEpochKey, error) {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return nil, errors.New("room closed")
+	}
+	kh, err := invokeHandle("room_outbound_media_key", map[string]any{
+		"handle": h,
+		"now_ms": uint64(time.Now().UnixMilli()),
+	}, false)
+	if err != nil {
+		return nil, err
+	}
+	return newMediaEpochKey(kh), nil
+}
+
+func (r *Room) InboundMediaKey(peerID string) *MediaEpochKey {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return nil
+	}
+	raw, err := invoke("room_inbound_media_key", map[string]any{
+		"handle":  h,
+		"peer_id": peerID,
+		"now_ms":  uint64(time.Now().UnixMilli()),
+	}, false)
+	if err != nil || string(raw) == "null" {
+		return nil
+	}
+	var res struct {
+		Handle uint32 `json:"handle"`
+	}
+	if json.Unmarshal(raw, &res) != nil || res.Handle == 0 {
+		return nil
+	}
+	return newMediaEpochKey(res.Handle)
+}
+
+func (r *Room) PeerMediaRtcPolicy(peerID string) MediaRtcPolicy {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return MediaRtcPolicy{Allowed: false, RelayOnly: true}
+	}
+	raw, err := invoke("room_peer_media_rtc_policy", map[string]any{
+		"handle":  h,
+		"peer_id": peerID,
+		"now_ms":  uint64(time.Now().UnixMilli()),
+	}, false)
+	if err != nil {
+		return MediaRtcPolicy{Allowed: false, RelayOnly: true}
+	}
+	var out MediaRtcPolicy
+	if json.Unmarshal(raw, &out) != nil {
+		return MediaRtcPolicy{Allowed: false, RelayOnly: true}
+	}
+	return out
+}
+
+func (r *Room) PeerSafetyNumber(peerID string) []string {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return nil
+	}
+	raw, err := invoke("room_peer_safety_number", map[string]any{
+		"handle":  h,
+		"peer_id": peerID,
+		"now_ms":  uint64(time.Now().UnixMilli()),
+	}, false)
+	if err != nil || string(raw) == "null" {
+		return nil
+	}
+	var out []string
+	if json.Unmarshal(raw, &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func (r *Room) MediaSafetyNumber() []string {
+	r.mu.Lock()
+	h := r.handle
+	r.mu.Unlock()
+	if h == 0 {
+		return nil
+	}
+	raw, err := invoke("room_media_safety_number", map[string]any{
+		"handle": h,
+		"now_ms": uint64(time.Now().UnixMilli()),
+	}, false)
+	if err != nil || string(raw) == "null" {
+		return nil
+	}
+	var out []string
+	if json.Unmarshal(raw, &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func (r *Room) Close() error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	h := r.handle
+	r.handle = 0
+	peers := r.peers
+	r.peers = nil
+	socks := r.openSockets
+	r.openSockets = make(map[int]*wsClient)
+	clear(r.endpointRosters)
+	cancel := r.cancelDial
+	var cachedRev string
+	var hasCachedRev bool
+	if h != 0 {
+		if raw, err := invoke("room_revocations_json", map[string]any{"handle": h}, false); err == nil {
+			if json.Unmarshal(raw, &cachedRev) == nil {
+				hasCachedRev = true
+			}
+		}
+	}
+	r.cachedRevocationsJSON = cachedRev
+	r.hasCachedRevocations = hasCachedRev
+	r.mu.Unlock()
+	r.eventMu.Lock()
+	r.eventClosed = true
+	if r.eventCond != nil {
+		r.eventCond.Broadcast()
+	}
+	r.eventMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	close(r.done)
+	for _, a := range peers {
+		a.Close()
+	}
+	for _, ws := range socks {
+		_ = ws.SendText(`{"t":"leave"}`)
+		_ = ws.Close()
+	}
+	freeHandle(h)
+	return nil
+}
+
+func (r *Room) String() string   { return "<redacted>" }
+func (r *Room) GoString() string { return "<redacted>" }
