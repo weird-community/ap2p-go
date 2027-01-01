@@ -29,7 +29,7 @@ const (
 	MaxBlobBytes               int    = 256 * 1024 * 1024
 	maxBlobChunks              int    = 16384
 	MaxBlockResponseBytes      int    = 1052672
-	DefaultMaxStreamBlobBytes  uint64 = 16 * 1024 * 1024
+	DefaultMaxStreamBlobBytes  uint64 = 64 * 1024 * 1024
 	DefaultStreamWindowChunks         = 8
 	DefaultMaxConcurrentXfers         = 8
 	DefaultChunkedConcurrency         = 4

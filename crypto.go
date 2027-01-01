@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,6 +13,28 @@ import (
 
 // ErrDisposed is returned when a closed/disposed handle is used.
 var ErrDisposed = errors.New("handle disposed")
+
+// ErrPeerNotFound is matched via errors.Is for unicast sends to absent/unverified peers.
+var ErrPeerNotFound = errors.New("peer not found")
+
+// PeerNotFoundError is returned when a unicast send targets an absent or unverified peer.
+type PeerNotFoundError struct {
+	PeerID string
+}
+
+func (e *PeerNotFoundError) Error() string { return "peer not found: " + e.PeerID }
+func (e *PeerNotFoundError) Unwrap() error { return ErrPeerNotFound }
+
+func parsePeerError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.HasPrefix(msg, "PEER_NOT_FOUND:") {
+		return &PeerNotFoundError{PeerID: strings.TrimPrefix(msg, "PEER_NOT_FOUND:")}
+	}
+	return err
+}
 
 func invoke(op string, args map[string]any, needEntropy bool) (json.RawMessage, error) {
 	eng, err := wasm.Default()
@@ -54,6 +77,105 @@ func unb64(s string) ([]byte, error) {
 type Fingerprint struct {
 	Hex   string `json:"hex"`
 	Emoji string `json:"emoji"`
+}
+
+// PeerPublicKeys holds a verified peer's Ed25519 and ML-DSA-65 public keys
+// (plus optional root keys when authenticated via delegation).
+type PeerPublicKeys struct {
+	Ed25519            []byte
+	MLDSA65            []byte
+	Ed25519B64URL      string
+	MLDSA65B64URL      string
+	RootEd25519        []byte
+	RootMLDSA65        []byte
+	RootEd25519B64URL  string
+	RootMLDSA65B64URL  string
+}
+
+func (p PeerPublicKeys) EffectiveEd25519() []byte {
+	if len(p.RootEd25519) > 0 {
+		return p.RootEd25519
+	}
+	return p.Ed25519
+}
+
+func (p PeerPublicKeys) EffectiveMLDSA65() []byte {
+	if len(p.RootMLDSA65) > 0 {
+		return p.RootMLDSA65
+	}
+	return p.MLDSA65
+}
+
+func parsePeerPublicKeysJSON(raw json.RawMessage) (*PeerPublicKeys, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var dto struct {
+		EdPub       string `json:"ed_pub"`
+		MldsaPub    string `json:"mldsa_pub"`
+		RootEdPub   string `json:"root_ed_pub"`
+		RootMldsaPub string `json:"root_mldsa_pub"`
+	}
+	if err := json.Unmarshal(raw, &dto); err != nil {
+		return nil, err
+	}
+	ed, err := base64.RawURLEncoding.DecodeString(dto.EdPub)
+	if err != nil {
+		return nil, err
+	}
+	ml, err := base64.RawURLEncoding.DecodeString(dto.MldsaPub)
+	if err != nil {
+		return nil, err
+	}
+	out := &PeerPublicKeys{
+		Ed25519:       ed,
+		MLDSA65:       ml,
+		Ed25519B64URL: dto.EdPub,
+		MLDSA65B64URL: dto.MldsaPub,
+	}
+	if dto.RootEdPub != "" {
+		red, err := base64.RawURLEncoding.DecodeString(dto.RootEdPub)
+		if err != nil {
+			return nil, err
+		}
+		out.RootEd25519 = red
+		out.RootEd25519B64URL = dto.RootEdPub
+	}
+	if dto.RootMldsaPub != "" {
+		rml, err := base64.RawURLEncoding.DecodeString(dto.RootMldsaPub)
+		if err != nil {
+			return nil, err
+		}
+		out.RootMLDSA65 = rml
+		out.RootMLDSA65B64URL = dto.RootMldsaPub
+	}
+	return out, nil
+}
+
+// PeerIdentityInfo combines a verified peer's fingerprint, public keys, and delegation info.
+type PeerIdentityInfo struct {
+	Fingerprint Fingerprint
+	PublicKeys  PeerPublicKeys
+	Delegation  *PeerDelegationInfo
+}
+
+// PeerTransport reports whether traffic to a verified peer flows over signaling,
+// relayed WebRTC (TURN), or direct WebRTC.
+type PeerTransport string
+
+const (
+	PeerTransportSignaling  PeerTransport = "signaling"
+	PeerTransportRelayedRTC PeerTransport = "relayed_rtc"
+	PeerTransportDirectRTC  PeerTransport = "direct_rtc"
+)
+
+// RoomConnectionStatus describes a Room's live connection state.
+type RoomConnectionStatus struct {
+	State           string // "connecting" | "joined" | "reconnecting" | "closed"
+	ActiveEndpoints int
+	TotalEndpoints  int
+	Attempt         int
+	Reason          string
 }
 
 const (
@@ -287,6 +409,77 @@ func HybridIdentityFromSeedBase64Url(seedB64 string, cfg *NamespaceConfig) (*Hyb
 		return nil, err
 	}
 	return &HybridIdentity{handle: h}, nil
+}
+
+// HybridIdentityFromSeed derives a HybridIdentity from a 32-byte seed and namespace config.
+func HybridIdentityFromSeed(seed []byte, cfg *NamespaceConfig) (*HybridIdentity, error) {
+	ch, err := cfg.getHandle()
+	if err != nil {
+		return nil, err
+	}
+	h, err := invokeHandle("identity_from_seed", map[string]any{"seed": b64(seed), "config": ch}, false)
+	if err != nil {
+		return nil, err
+	}
+	return &HybridIdentity{handle: h}, nil
+}
+
+// HybridIdentityFromKeySeeds imports raw 32-byte Ed25519 and ML-DSA-65 signing key seeds.
+func HybridIdentityFromKeySeeds(edSeed, mldsaSeed []byte) (*HybridIdentity, error) {
+	h, err := invokeHandle("identity_from_key_seeds", map[string]any{
+		"ed_seed":    b64(edSeed),
+		"mldsa_seed": b64(mldsaSeed),
+	}, false)
+	if err != nil {
+		return nil, err
+	}
+	return &HybridIdentity{handle: h}, nil
+}
+
+// HybridIdentityFromKeySeedsBase64Url imports base64url-encoded 32-byte Ed25519 and ML-DSA-65 seeds.
+func HybridIdentityFromKeySeedsBase64Url(edSeedB64URL, mldsaSeedB64URL string) (*HybridIdentity, error) {
+	h, err := invokeHandle("identity_from_key_seeds_b64url", map[string]any{
+		"ed_seed_b64url":    edSeedB64URL,
+		"mldsa_seed_b64url": mldsaSeedB64URL,
+	}, false)
+	if err != nil {
+		return nil, err
+	}
+	return &HybridIdentity{handle: h}, nil
+}
+
+// EdPub returns the identity's 32-byte Ed25519 public key.
+func (id *HybridIdentity) EdPub() ([]byte, error) {
+	h, err := id.getHandle()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := invoke("identity_ed_pub", map[string]any{"handle": h}, false)
+	if err != nil {
+		return nil, err
+	}
+	var out string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return unb64(out)
+}
+
+// MLDSAPub returns the identity's 1952-byte ML-DSA-65 public key.
+func (id *HybridIdentity) MLDSAPub() ([]byte, error) {
+	h, err := id.getHandle()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := invoke("identity_mldsa_pub", map[string]any{"handle": h}, false)
+	if err != nil {
+		return nil, err
+	}
+	var out string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return unb64(out)
 }
 
 func (id *HybridIdentity) getHandle() (uint32, error) {

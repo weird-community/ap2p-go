@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/rand"
 	"net/url"
 	"sort"
 	"strings"
@@ -41,6 +42,15 @@ const (
 	multiConnectSettle = 250 * time.Millisecond
 )
 
+var fatalRelayErrorCodes = map[string]bool{
+	"room-full":          true,
+	"too-many-rooms":     true,
+	"origin-not-allowed": true,
+	"invalid-room":       true,
+	"invalid-peer":       true,
+	"app-suspended":      true,
+}
+
 func isRoomDataEvent(t string) bool {
 	return t == "message" || t == "binary" || t == "assembly_dropped" || t == "identity_revoked"
 }
@@ -53,21 +63,27 @@ type RoomEndpoint struct {
 }
 
 type RoomEvent struct {
-	Type        string
-	PeerID      string
-	Identity    *Fingerprint
-	Delegation  *PeerDelegationInfo
-	Root        *Fingerprint
-	Tombstone   json.RawMessage
-	Payload     json.RawMessage
-	Data        []byte
-	ID          string
-	Reason      string
-	AllowDirect bool
-	Epoch       string
-	Gen         uint64
-	PurgePrior  bool
-	Count       int
+	Type          string
+	PeerID        string
+	Identity      *Fingerprint
+	PublicKeys    *PeerPublicKeys
+	Delegation    *PeerDelegationInfo
+	Transport     PeerTransport
+	Status        *RoomConnectionStatus
+	Code          string
+	Message       string
+	EndpointIndex int
+	Root          *Fingerprint
+	Tombstone     json.RawMessage
+	Payload       json.RawMessage
+	Data          []byte
+	ID            string
+	Reason        string
+	AllowDirect   bool
+	Epoch         string
+	Gen           uint64
+	PurgePrior    bool
+	Count         int
 }
 
 type CoverSchedule string
@@ -141,8 +157,10 @@ type RoomOptions struct {
 	AllowProxyWithRtc bool
 	RtcFactory        RtcFactory
 	AllowsDirect      func(peerID string, identity *Fingerprint) bool
-	Revocations       *RevocationStore
-	PinnedRoots       []string
+	Revocations          *RevocationStore
+	PinnedRoots          []string
+	DisableAutoReconnect bool
+	MaxReconnectDelay    time.Duration
 }
 
 func (o RoomOptions) resolveEndpoints() ([]RoomEndpoint, error) {
@@ -207,6 +225,18 @@ type Room struct {
 	handle                uint32
 	tickInterval          time.Duration
 	openSockets           map[int]*wsClient
+	socketOpenedAt        map[int]time.Time
+	connectingEps         map[int]bool
+	reconnectTimers       map[int]*time.Timer
+	reconnectAttempts     map[int]int
+	fatalEps              map[int]bool
+	peerTransports        map[string]PeerTransport
+	peerFps               map[string]Fingerprint
+	peerKeys              map[string]*PeerPublicKeys
+	resolvedEndpoints     []RoomEndpoint
+	autoReconnect         bool
+	maxReconnectDelay     time.Duration
+	dialCtx               context.Context
 	endpointRosters       map[int][]string
 	pendingInitial        int
 	rtcFactory            RtcFactory
@@ -342,27 +372,50 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 	if allowsFn == nil {
 		allowsFn = func(string, *Fingerprint) bool { return false }
 	}
-	dialCtx, cancelDial := context.WithCancel(ctx)
+	maxDelay := opts.MaxReconnectDelay
+	if maxDelay <= 0 {
+		maxDelay = 30 * time.Second
+	}
+	if maxDelay < 250*time.Millisecond {
+		maxDelay = 250 * time.Millisecond
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	roomCtx, cancelRoom := context.WithCancel(context.Background())
 	r := &Room{
-		RoomID:          info.RoomID,
-		PeerID:          info.SelfPeerID,
-		PubsubTopic:     info.PubsubTopic,
-		cfg:             opts.Config,
-		revocations:     opts.Revocations,
-		handle:          h,
-		tickInterval:    time.Duration(tickMs) * time.Millisecond,
-		openSockets:     make(map[int]*wsClient),
-		endpointRosters: make(map[int][]string),
-		pendingInitial:  len(endpoints),
-		rtcFactory:      opts.RtcFactory,
-		allowsDirect:    allowsFn,
-		peers:           make(map[string]RtcPeerAdapter),
-		events:          make(chan RoomEvent, 256),
-		rtcIn:           make(chan map[string]any, 4096),
-		done:            make(chan struct{}),
-		cancelDial:      cancelDial,
+		RoomID:            info.RoomID,
+		PeerID:            info.SelfPeerID,
+		PubsubTopic:       info.PubsubTopic,
+		cfg:               opts.Config,
+		revocations:       opts.Revocations,
+		handle:            h,
+		tickInterval:      time.Duration(tickMs) * time.Millisecond,
+		openSockets:       make(map[int]*wsClient),
+		socketOpenedAt:    make(map[int]time.Time),
+		connectingEps:     make(map[int]bool),
+		reconnectTimers:   make(map[int]*time.Timer),
+		reconnectAttempts: make(map[int]int),
+		fatalEps:          make(map[int]bool),
+		peerTransports:    make(map[string]PeerTransport),
+		peerFps:           make(map[string]Fingerprint),
+		peerKeys:          make(map[string]*PeerPublicKeys),
+		resolvedEndpoints: endpoints,
+		autoReconnect:     !opts.DisableAutoReconnect,
+		maxReconnectDelay: maxDelay,
+		dialCtx:           roomCtx,
+		endpointRosters:   make(map[int][]string),
+		pendingInitial:    len(endpoints),
+		rtcFactory:        opts.RtcFactory,
+		allowsDirect:      allowsFn,
+		peers:             make(map[string]RtcPeerAdapter),
+		events:            make(chan RoomEvent, 256),
+		rtcIn:             make(chan map[string]any, 4096),
+		done:              make(chan struct{}),
+		cancelDial:        cancelRoom,
 	}
 	r.eventCond = sync.NewCond(&r.eventMu)
+	r.emit(RoomEvent{Type: "connection_status", Status: &RoomConnectionStatus{State: "connecting", TotalEndpoints: len(endpoints)}})
 	if opts.Revocations != nil {
 		if opts.Identity != nil {
 			if fp, err := opts.Identity.EffectiveFingerprint(); err == nil {
@@ -415,16 +468,21 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 	joinBytes, _ := json.Marshal(map[string]any{"t": "join", "room": r.RoomID, "peer": r.PeerID})
 
 	for idx, ep := range endpoints {
+		r.mu.Lock()
+		r.connectingEps[idx] = true
+		r.mu.Unlock()
 		go func(i int, e RoomEndpoint) {
-			ws, err := dialWS(dialCtx, e.WsURL, e.HostHeader, e.OriginHeader, e.Proxy)
+			ws, err := dialWS(roomCtx, e.WsURL, e.HostHeader, e.OriginHeader, e.Proxy)
 			if err == nil {
 				r.mu.Lock()
-				closed := r.closed
+				skip := r.closed || r.fatalEps[i] || r.openSockets[i] != nil
 				r.mu.Unlock()
-				if closed {
+				if skip {
 					_ = ws.Close()
-					err = errors.New("room closed")
-				} else if sendErr := ws.SendText(string(joinBytes)); sendErr != nil {
+					outcomes <- dialOutcome{idx: i, ws: nil, err: errors.New("endpoint superseded or closed")}
+					return
+				}
+				if sendErr := ws.SendText(string(joinBytes)); sendErr != nil {
 					_ = ws.Close()
 					err = sendErr
 				}
@@ -447,14 +505,23 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 			if r.pendingInitial > 0 {
 				r.pendingInitial--
 			}
+			delete(r.connectingEps, res.idx)
+			installed := false
 			if res.err == nil {
+				if r.closed || r.fatalEps[res.idx] || r.openSockets[res.idx] != nil {
+					r.mu.Unlock()
+					_ = res.ws.Close()
+					continue
+				}
 				r.openSockets[res.idx] = res.ws
+				r.socketOpenedAt[res.idx] = time.Now()
+				installed = true
 			} else {
 				lastErr = res.err
 			}
 			openCount := len(r.openSockets)
 			r.mu.Unlock()
-			if res.err == nil {
+			if installed {
 				go r.readLoop(res.idx, res.ws)
 				if total > 1 && openCount > 0 && settleTimer == nil && settled < total {
 					settleTimer = time.NewTimer(multiConnectSettle)
@@ -463,6 +530,12 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 			}
 		case <-settleCh:
 			settled = total
+		case <-ctx.Done():
+			if settleTimer != nil {
+				settleTimer.Stop()
+			}
+			_ = r.Close()
+			return nil, ctx.Err()
 		}
 	}
 	if settleTimer != nil {
@@ -471,6 +544,14 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 
 	r.mu.Lock()
 	openCount := len(r.openSockets)
+	var failedInitial []int
+	if r.autoReconnect && openCount > 0 {
+		for idx := 0; idx < total; idx++ {
+			if r.openSockets[idx] == nil && !r.connectingEps[idx] && !r.fatalEps[idx] {
+				failedInitial = append(failedInitial, idx)
+			}
+		}
+	}
 	r.mu.Unlock()
 	if openCount == 0 {
 		_ = r.Close()
@@ -478,6 +559,9 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 			return nil, lastErr
 		}
 		return nil, errors.New("all room endpoints failed")
+	}
+	for _, idx := range failedInitial {
+		r.scheduleReconnect(idx)
 	}
 
 	// Drain any late initial dial outcomes in the background so they join smoothly.
@@ -498,6 +582,7 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 				if r.pendingInitial > 0 {
 					r.pendingInitial--
 				}
+				delete(r.connectingEps, res.idx)
 				if r.closed {
 					r.mu.Unlock()
 					if res.ws != nil {
@@ -506,16 +591,26 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 					return
 				}
 				if res.err == nil {
+					if r.fatalEps[res.idx] || r.openSockets[res.idx] != nil {
+						r.mu.Unlock()
+						_ = res.ws.Close()
+						continue
+					}
 					r.openSockets[res.idx] = res.ws
+					r.socketOpenedAt[res.idx] = time.Now()
 					r.mu.Unlock()
 					go r.readLoop(res.idx, res.ws)
 				} else {
-					shouldClose := len(r.openSockets) == 0 && r.pendingInitial == 0 && !r.wsClosedEmitted
+					sched := r.autoReconnect && !r.fatalEps[res.idx]
+					shouldClose := !sched && len(r.openSockets) == 0 && r.pendingInitial == 0 && len(r.reconnectTimers) == 0 && len(r.connectingEps) == 0 && !r.wsClosedEmitted
 					if shouldClose {
 						r.wsClosedEmitted = true
 					}
 					r.mu.Unlock()
-					if shouldClose {
+					if sched {
+						r.scheduleReconnect(res.idx)
+					} else if shouldClose {
+						r.emit(RoomEvent{Type: "connection_status", Status: &RoomConnectionStatus{State: "closed", Reason: "ws_closed"}})
 						r.emit(RoomEvent{Type: "ws_closed"})
 					}
 				}
@@ -534,6 +629,7 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 		}
 	}()
 	go r.eventLoop()
+	r.emitJoinedStatus()
 	r.feed(map[string]any{"type": "timer_tick"})
 	go r.tickLoop()
 	return r, nil
@@ -653,22 +749,254 @@ func (r *Room) unionRosterLocked() []string {
 	return out
 }
 
-func (r *Room) handleEndpointClosed(idx int) {
+func (r *Room) emitJoinedStatus() {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return
 	}
+	r.wsClosedEmitted = false
+	active := len(r.openSockets)
+	total := len(r.resolvedEndpoints)
+	r.mu.Unlock()
+	r.emit(RoomEvent{
+		Type: "connection_status",
+		Status: &RoomConnectionStatus{
+			State:           "joined",
+			ActiveEndpoints: active,
+			TotalEndpoints:  total,
+		},
+	})
+}
+
+func (r *Room) refreshPeerTransport(remote string) {
+	r.mu.Lock()
+	h := r.handle
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || h == 0 {
+		return
+	}
+	raw, err := invoke("room_peer_transport", map[string]any{"handle": h, "peer_id": remote}, false)
+	if err != nil {
+		return
+	}
+	if string(raw) == "null" {
+		r.mu.Lock()
+		delete(r.peerTransports, remote)
+		r.mu.Unlock()
+		return
+	}
+	var ts string
+	if json.Unmarshal(raw, &ts) != nil || ts == "" {
+		return
+	}
+	t := PeerTransport(ts)
+	r.mu.Lock()
+	changed := r.peerTransports[remote] != t
+	if changed {
+		r.peerTransports[remote] = t
+	}
+	r.mu.Unlock()
+	if changed {
+		r.emit(RoomEvent{Type: "peer_transport_changed", PeerID: remote, Transport: t})
+	}
+}
+
+func reconnectBackoffBase(attempt int, maxDelay time.Duration) time.Duration {
+	shift := attempt - 1
+	if shift < 0 {
+		shift = 0
+	}
+	if shift > 20 {
+		shift = 20
+	}
+	base := (500 * time.Millisecond) << shift
+	if base > maxDelay {
+		base = maxDelay
+	}
+	return base
+}
+
+func (r *Room) scheduleReconnect(idx int) {
+	r.mu.Lock()
+	if r.closed || !r.autoReconnect || r.fatalEps[idx] || r.openSockets[idx] != nil || r.connectingEps[idx] || r.reconnectTimers[idx] != nil || idx < 0 || idx >= len(r.resolvedEndpoints) {
+		r.mu.Unlock()
+		return
+	}
+	attempt := r.reconnectAttempts[idx] + 1
+	r.reconnectAttempts[idx] = attempt
+	emitReconn := len(r.openSockets) == 0
+	maxDelay := r.maxReconnectDelay
+	total := len(r.resolvedEndpoints)
+	base := reconnectBackoffBase(attempt, maxDelay)
+	delay := time.Duration(float64(base) * (0.75 + 0.5*rand.Float64()))
+	if delay < 100*time.Millisecond {
+		delay = 100 * time.Millisecond
+	}
+	r.reconnectTimers[idx] = time.AfterFunc(delay, func() {
+		r.mu.Lock()
+		delete(r.reconnectTimers, idx)
+		r.mu.Unlock()
+		r.attemptReconnect(idx)
+	})
+	r.mu.Unlock()
+	if emitReconn {
+		r.emit(RoomEvent{Type: "connection_status", Status: &RoomConnectionStatus{State: "reconnecting", Attempt: attempt, TotalEndpoints: total}})
+	}
+}
+
+func (r *Room) attemptReconnect(idx int) {
+	r.mu.Lock()
+	if r.closed || r.fatalEps[idx] || r.openSockets[idx] != nil || r.connectingEps[idx] || idx < 0 || idx >= len(r.resolvedEndpoints) {
+		r.mu.Unlock()
+		return
+	}
+	r.connectingEps[idx] = true
+	ep := r.resolvedEndpoints[idx]
+	ctx := r.dialCtx
+	rid := r.RoomID
+	pid := r.PeerID
+	r.mu.Unlock()
+
+	ws, err := dialWS(ctx, ep.WsURL, ep.HostHeader, ep.OriginHeader, ep.Proxy)
+	if err != nil {
+		r.mu.Lock()
+		delete(r.connectingEps, idx)
+		retry := !r.closed && r.autoReconnect && !r.fatalEps[idx] && r.openSockets[idx] == nil
+		r.mu.Unlock()
+		if retry {
+			r.scheduleReconnect(idx)
+		}
+		return
+	}
+	r.mu.Lock()
+	if r.closed || r.fatalEps[idx] || r.openSockets[idx] != nil {
+		delete(r.connectingEps, idx)
+		r.mu.Unlock()
+		_ = ws.Close()
+		return
+	}
+	r.openSockets[idx] = ws
+	r.socketOpenedAt[idx] = time.Now()
+	r.mu.Unlock()
+
+	joinBytes, _ := json.Marshal(map[string]any{"t": "join", "room": rid, "peer": pid})
+	if sendErr := ws.SendText(string(joinBytes)); sendErr != nil {
+		r.mu.Lock()
+		if r.openSockets[idx] == ws {
+			delete(r.openSockets, idx)
+			delete(r.socketOpenedAt, idx)
+		}
+		delete(r.connectingEps, idx)
+		retry := !r.closed && r.autoReconnect && !r.fatalEps[idx] && r.openSockets[idx] == nil
+		r.mu.Unlock()
+		_ = ws.Close()
+		if retry {
+			r.scheduleReconnect(idx)
+		}
+		return
+	}
+	r.mu.Lock()
+	stale := r.closed || r.fatalEps[idx] || r.openSockets[idx] != ws
+	delete(r.connectingEps, idx)
+	r.mu.Unlock()
+	if stale {
+		_ = ws.Close()
+		return
+	}
+	r.emitJoinedStatus()
+	go r.readLoop(idx, ws)
+}
+
+// Wake clears paused fatal endpoint flags, forces immediate reconnects for endpoints
+// that were rejected (even if the relay kept the socket open), pings live sockets,
+// and reconnects any closed endpoints without waiting for backoff timers.
+func (r *Room) Wake() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	var fatalSocks []*wsClient
+	hadFatalRoster := false
+	for idx := range r.fatalEps {
+		if ws := r.openSockets[idx]; ws != nil {
+			fatalSocks = append(fatalSocks, ws)
+			delete(r.openSockets, idx)
+			delete(r.socketOpenedAt, idx)
+		}
+		if _, ok := r.endpointRosters[idx]; ok {
+			delete(r.endpointRosters, idx)
+			hadFatalRoster = true
+		}
+	}
+	clear(r.fatalEps)
+	now := time.Now()
+	type sockEntry struct {
+		idx int
+		ws  *wsClient
+	}
+	live := make([]sockEntry, 0, len(r.openSockets))
+	for idx, ws := range r.openSockets {
+		if opened, ok := r.socketOpenedAt[idx]; ok && now.Sub(opened) >= 10*time.Second {
+			r.reconnectAttempts[idx] = 0
+		}
+		live = append(live, sockEntry{idx: idx, ws: ws})
+	}
+	total := len(r.resolvedEndpoints)
+	var reconnectIdxs []int
+	for idx := 0; idx < total; idx++ {
+		if r.openSockets[idx] == nil {
+			if tm := r.reconnectTimers[idx]; tm != nil {
+				tm.Stop()
+				delete(r.reconnectTimers, idx)
+			}
+			r.reconnectAttempts[idx] = 0
+			reconnectIdxs = append(reconnectIdxs, idx)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, ws := range fatalSocks {
+		_ = ws.Close()
+	}
+	if hadFatalRoster {
+		r.syncRoster()
+	}
+	for _, se := range live {
+		if err := se.ws.SendText(`{"t":"ping"}`); err != nil {
+			r.handleEndpointClosed(se.idx, se.ws)
+		}
+	}
+	for _, idx := range reconnectIdxs {
+		go r.attemptReconnect(idx)
+	}
+}
+
+func (r *Room) handleEndpointClosed(idx int, wsRef *wsClient) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	if wsRef != nil && r.openSockets[idx] != wsRef {
+		r.mu.Unlock()
+		return
+	}
 	ws := r.openSockets[idx]
 	delete(r.openSockets, idx)
+	delete(r.socketOpenedAt, idx)
 	_, hadRoster := r.endpointRosters[idx]
 	if hadRoster {
 		delete(r.endpointRosters, idx)
 	}
-	allDown := len(r.openSockets) == 0 && r.pendingInitial == 0 && !r.wsClosedEmitted
+	sched := r.autoReconnect && !r.fatalEps[idx]
+	allDown := !sched && len(r.openSockets) == 0 && r.pendingInitial == 0 && len(r.reconnectTimers) == 0 && len(r.connectingEps) == 0 && !r.wsClosedEmitted
 	if allDown {
 		r.wsClosedEmitted = true
 	}
+	hadFatal := len(r.fatalEps) > 0
 	r.mu.Unlock()
 	if ws != nil {
 		_ = ws.Close()
@@ -676,7 +1004,14 @@ func (r *Room) handleEndpointClosed(idx int) {
 	if hadRoster {
 		r.syncRoster()
 	}
-	if allDown {
+	if sched {
+		r.scheduleReconnect(idx)
+	} else if allDown {
+		reason := "ws_closed"
+		if hadFatal {
+			reason = "relay_rejected"
+		}
+		r.emit(RoomEvent{Type: "connection_status", Status: &RoomConnectionStatus{State: "closed", Reason: reason}})
 		r.emit(RoomEvent{Type: "ws_closed"})
 	}
 }
@@ -685,10 +1020,10 @@ func (r *Room) readLoop(idx int, ws *wsClient) {
 	for {
 		text, err := ws.ReadText()
 		if err != nil {
-			r.handleEndpointClosed(idx)
+			r.handleEndpointClosed(idx, ws)
 			return
 		}
-		r.handleWsText(idx, text)
+		r.handleWsText(idx, text, ws)
 	}
 }
 
@@ -747,14 +1082,18 @@ func (r *Room) tickLoop() {
 			if time.Since(lastPing) >= 20*time.Second {
 				lastPing = time.Now()
 				r.mu.Lock()
+				now := time.Now()
 				socks := make(map[int]*wsClient, len(r.openSockets))
 				for k, v := range r.openSockets {
+					if opened, ok := r.socketOpenedAt[k]; ok && now.Sub(opened) >= 10*time.Second {
+						r.reconnectAttempts[k] = 0
+					}
 					socks[k] = v
 				}
 				r.mu.Unlock()
 				for idx, ws := range socks {
 					if err := ws.SendText(`{"t":"ping"}`); err != nil {
-						r.handleEndpointClosed(idx)
+						r.handleEndpointClosed(idx, ws)
 					}
 				}
 			}
@@ -762,13 +1101,41 @@ func (r *Room) tickLoop() {
 	}
 }
 
-func (r *Room) handleWsText(idx int, raw string) {
+func (r *Room) handleWsText(idx int, raw string, wsRef *wsClient) {
+	r.mu.Lock()
+	if r.closed || (wsRef != nil && r.openSockets[idx] != wsRef) {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
 	var msg map[string]any
 	if json.Unmarshal([]byte(raw), &msg) != nil {
 		return
 	}
 	t, _ := msg["t"].(string)
 	switch t {
+	case "error":
+		code, _ := msg["code"].(string)
+		if code == "" {
+			code = "unknown"
+		}
+		emsg, _ := msg["message"].(string)
+		r.mu.Lock()
+		if fatalRelayErrorCodes[code] {
+			r.fatalEps[idx] = true
+			if tm := r.reconnectTimers[idx]; tm != nil {
+				tm.Stop()
+				delete(r.reconnectTimers, idx)
+			}
+		} else {
+			if r.reconnectAttempts[idx] < 1 {
+				r.reconnectAttempts[idx] = 1
+			} else {
+				r.reconnectAttempts[idx]++
+			}
+		}
+		r.mu.Unlock()
+		r.emit(RoomEvent{Type: "relay_error", Code: code, Message: emsg, EndpointIndex: idx})
 	case "peers":
 		arr, _ := msg["peers"].([]any)
 		peers := make([]string, 0, len(arr))
@@ -785,6 +1152,7 @@ func (r *Room) handleWsText(idx int, raw string) {
 			r.mu.Unlock()
 			return
 		}
+		r.reconnectAttempts[idx] = 0
 		r.endpointRosters[idx] = peers
 		r.mu.Unlock()
 		r.syncRoster()
@@ -925,6 +1293,11 @@ func (r *Room) feedLocked(input map[string]any, deferred *[]func(), events *[]Ro
 		return err
 	}
 	r.dispatchCmdsLocked(raw, deferred, events, checks)
+	if it, _ := input["type"].(string); it == "dc_open" || it == "dc_closed" {
+		if pid, _ := input["peer_id"].(string); pid != "" {
+			r.refreshPeerTransport(pid)
+		}
+	}
 	return nil
 }
 
@@ -979,14 +1352,10 @@ func (r *Room) dispatchCmdsLocked(raw json.RawMessage, deferred *[]func(), event
 			r.mu.Unlock()
 			// Defer socket writes outside feedMu so a stalled operator cannot freeze the engine.
 			*deferred = append(*deferred, func() {
-				var dead []int
 				for idx, ws := range socks {
 					if err := ws.SendText(frameStr); err != nil {
-						dead = append(dead, idx)
+						go r.handleEndpointClosed(idx, ws)
 					}
-				}
-				for _, idx := range dead {
-					go r.handleEndpointClosed(idx)
 				}
 			})
 		case "send_dc_text":
@@ -1113,8 +1482,18 @@ func (r *Room) dispatchCmdsLocked(raw json.RawMessage, deferred *[]func(), event
 			if r.revocations != nil && cmd.Identity != nil {
 				r.exportRevocationsMirror()
 			}
-			*events = append(*events, RoomEvent{Type: "peer_verified", PeerID: cmd.PeerID, Identity: cmd.Identity, Delegation: cmd.Delegation})
+			pks := r.PeerPublicKeys(cmd.PeerID)
+			r.mu.Lock()
+			if cmd.Identity != nil {
+				r.peerFps[cmd.PeerID] = *cmd.Identity
+			}
+			if pks != nil {
+				r.peerKeys[cmd.PeerID] = pks
+			}
+			r.mu.Unlock()
+			*events = append(*events, RoomEvent{Type: "peer_verified", PeerID: cmd.PeerID, Identity: cmd.Identity, PublicKeys: pks, Delegation: cmd.Delegation})
 			*checks = append(*checks, verifiedCheck{peerID: cmd.PeerID, identity: cmd.Identity})
+			r.refreshPeerTransport(cmd.PeerID)
 		case "emit_identity_revoked":
 			if r.revocations != nil {
 				r.exportRevocationsMirror()
@@ -1123,6 +1502,11 @@ func (r *Room) dispatchCmdsLocked(raw json.RawMessage, deferred *[]func(), event
 		case "emit_self_delegation_invalid":
 			*events = append(*events, RoomEvent{Type: "self_delegation_invalid", Reason: cmd.Reason})
 		case "emit_peer_left":
+			r.mu.Lock()
+			delete(r.peerTransports, cmd.PeerID)
+			delete(r.peerFps, cmd.PeerID)
+			delete(r.peerKeys, cmd.PeerID)
+			r.mu.Unlock()
 			*events = append(*events, RoomEvent{Type: "peer_left", PeerID: cmd.PeerID})
 		case "emit_message":
 			*events = append(*events, RoomEvent{Type: "message", PeerID: cmd.From, Payload: cmd.Payload})
@@ -1134,6 +1518,7 @@ func (r *Room) dispatchCmdsLocked(raw json.RawMessage, deferred *[]func(), event
 			*events = append(*events, RoomEvent{Type: "assembly_dropped", PeerID: cmd.From, ID: cmd.ID, Reason: cmd.Reason})
 		case "emit_direct_policy_changed":
 			*events = append(*events, RoomEvent{Type: "direct_policy_changed", PeerID: cmd.PeerID, AllowDirect: cmd.AllowDirect})
+			r.refreshPeerTransport(cmd.PeerID)
 		case "emit_media_epoch_changed":
 			*events = append(*events, RoomEvent{Type: "media_epoch_changed", PeerID: cmd.PeerID, Epoch: cmd.Epoch, Gen: cmd.Gen, PurgePrior: cmd.PurgePrior})
 		case "emit_media_signal":
@@ -1176,6 +1561,144 @@ func (r *Room) SendBinary(data []byte) error {
 	}
 	r.feed(map[string]any{"type": "send_binary", "data_b64": b64(data)})
 	return nil
+}
+
+func (r *Room) flushPendingCommandsLocked(deferred *[]func(), events *[]RoomEvent, checks *[]verifiedCheck) {
+	r.mu.Lock()
+	h := r.handle
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || h == 0 {
+		return
+	}
+	if raw, err := invoke("room_drain_pending_commands", map[string]any{"handle": h}, false); err == nil && len(raw) > 2 {
+		r.dispatchCmdsLocked(raw, deferred, events, checks)
+	}
+}
+
+func (r *Room) sendTo(op string, extra map[string]any) error {
+	r.mu.Lock()
+	h := r.handle
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || h == 0 {
+		return errors.New("room closed")
+	}
+	extra["handle"] = h
+	extra["now_ms"] = uint64(max(0, time.Now().UnixMilli()))
+	var deferred []func()
+	var events []RoomEvent
+	var checks []verifiedCheck
+	r.feedMu.Lock()
+	raw, err := invoke(op, extra, true)
+	if err != nil {
+		r.flushPendingCommandsLocked(&deferred, &events, &checks)
+	} else {
+		r.dispatchCmdsLocked(raw, &deferred, &events, &checks)
+	}
+	r.feedMu.Unlock()
+	for _, fn := range deferred {
+		fn()
+	}
+	for _, ev := range events {
+		r.emit(ev)
+	}
+	for _, vc := range checks {
+		if r.allowsDirect(vc.peerID, vc.identity) {
+			r.SetPeerDirectTrust(vc.peerID, true)
+		}
+	}
+	return parsePeerError(err)
+}
+
+func (r *Room) SendJSONTo(to string, payload any) error {
+	pl, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return r.sendTo("room_send_json_to", map[string]any{"to": to, "payload_json": string(pl)})
+}
+
+func (r *Room) SendBinaryTo(to string, data []byte) error {
+	return r.sendTo("room_send_binary_to", map[string]any{"to": to, "data": b64(data)})
+}
+
+func (r *Room) SendBlob(to string, plaintext []byte, chunkSize uint32) (*BlobSender, error) {
+	if chunkSize == 0 {
+		chunkSize = DefaultBlobChunkSize
+	}
+	sender, err := NewBlobSender(to, plaintext, chunkSize, DefaultStreamWindowChunks)
+	if err != nil {
+		return nil, err
+	}
+	offer, err := sender.OfferFrame()
+	if err != nil {
+		return nil, err
+	}
+	if err := r.SendBinaryTo(to, offer); err != nil {
+		return nil, err
+	}
+	return sender, nil
+}
+
+func (r *Room) PeerPublicKeys(peerID string) *PeerPublicKeys {
+	r.mu.Lock()
+	if cached, ok := r.peerKeys[peerID]; ok && cached != nil {
+		r.mu.Unlock()
+		return cached
+	}
+	h := r.handle
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || h == 0 {
+		return nil
+	}
+	raw, err := invoke("room_peer_public_keys", map[string]any{"handle": h, "peer_id": peerID}, false)
+	if err != nil {
+		return nil
+	}
+	pks, err := parsePeerPublicKeysJSON(raw)
+	if err != nil || pks == nil {
+		return nil
+	}
+	return pks
+}
+
+func (r *Room) PeerIdentity(peerID string) *PeerIdentityInfo {
+	r.mu.Lock()
+	fp, ok := r.peerFps[peerID]
+	r.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	pks := r.PeerPublicKeys(peerID)
+	if pks == nil {
+		return nil
+	}
+	return &PeerIdentityInfo{
+		Fingerprint: fp,
+		PublicKeys:  *pks,
+		Delegation:  r.PeerDelegation(peerID),
+	}
+}
+
+func (r *Room) PeerTransport(peerID string) (PeerTransport, bool) {
+	r.mu.Lock()
+	h := r.handle
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || h == 0 {
+		return "", false
+	}
+	raw, err := invoke("room_peer_transport", map[string]any{"handle": h, "peer_id": peerID}, false)
+	if err != nil || string(raw) == "null" {
+		return "", false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil || s == "" {
+		return "", false
+	}
+	return PeerTransport(s), true
 }
 
 func (r *Room) SetPeerDirectTrust(peerID string, trusted bool) {
@@ -1506,6 +2029,12 @@ func (r *Room) Close() error {
 	r.peers = nil
 	socks := r.openSockets
 	r.openSockets = make(map[int]*wsClient)
+	for idx, tm := range r.reconnectTimers {
+		tm.Stop()
+		delete(r.reconnectTimers, idx)
+	}
+	clear(r.socketOpenedAt)
+	clear(r.fatalEps)
 	clear(r.endpointRosters)
 	cancel := r.cancelDial
 	var cachedRev string
