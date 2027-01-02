@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,7 +28,7 @@ type wsClient struct {
 	conn   net.Conn
 	br     *bufio.Reader
 	wmu    sync.Mutex
-	closed bool
+	closed atomic.Bool
 }
 
 func wsAcceptKey(clientKey string) string {
@@ -187,7 +188,7 @@ func dialWS(ctx context.Context, rawURL, hostHeader, originHeader string, proxy 
 func (w *wsClient) sendFrame(opcode byte, payload []byte) error {
 	w.wmu.Lock()
 	defer w.wmu.Unlock()
-	if w.closed {
+	if w.closed.Load() {
 		return errors.New("ws closed")
 	}
 	_ = w.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
@@ -307,12 +308,8 @@ func (w *wsClient) ReadText() (string, error) {
 }
 
 func (w *wsClient) Close() error {
-	w.wmu.Lock()
-	if w.closed {
-		w.wmu.Unlock()
+	if !w.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	w.closed = true
-	w.wmu.Unlock()
 	return w.conn.Close()
 }

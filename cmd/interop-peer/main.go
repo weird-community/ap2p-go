@@ -255,6 +255,9 @@ func (a *tcpDcAdapter) Close() {
 	a.ln = nil
 	a.mu.Unlock()
 	if c != nil {
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
 		_ = c.Close()
 	}
 	if l != nil {
@@ -504,6 +507,19 @@ func main() {
 		if err := os.WriteFile(outFile, report, 0o600); err != nil {
 			panic(err)
 		}
+		waitTimer := time.NewTimer(500 * time.Millisecond)
+	waitLoop:
+		for {
+			select {
+			case <-waitTimer.C:
+				break waitLoop
+			case wev, ok := <-room.Events():
+				if !ok || wev.Type == "peer_left" || wev.Type == "ws_closed" {
+					break waitLoop
+				}
+			}
+		}
+		waitTimer.Stop()
 		_ = room.Close()
 	}
 }

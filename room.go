@@ -161,6 +161,8 @@ type RoomOptions struct {
 	PinnedRoots          []string
 	DisableAutoReconnect bool
 	MaxReconnectDelay    time.Duration
+	PingTimeout          time.Duration
+	WakeProbeTimeout     time.Duration
 }
 
 func (o RoomOptions) resolveEndpoints() ([]RoomEndpoint, error) {
@@ -226,6 +228,9 @@ type Room struct {
 	tickInterval          time.Duration
 	openSockets           map[int]*wsClient
 	socketOpenedAt        map[int]time.Time
+	pingDeadlines         map[int]time.Time
+	wakeProbeActive       map[int]bool
+	probeTimers           map[int]*time.Timer
 	connectingEps         map[int]bool
 	connectGens           map[int]uint64
 	nextConnectGen        uint64
@@ -240,6 +245,8 @@ type Room struct {
 	resolvedEndpoints     []RoomEndpoint
 	autoReconnect         bool
 	maxReconnectDelay     time.Duration
+	pingTimeout           time.Duration
+	wakeProbeTimeout      time.Duration
 	dialCtx               context.Context
 	endpointRosters       map[int][]string
 	pendingInitial        int
@@ -254,6 +261,11 @@ type Room struct {
 	eventStateCnt         int
 	eventDropped          int
 	eventClosed           bool
+	outMu                 sync.Mutex
+	outCond               *sync.Cond
+	outQ                  []func()
+	outClosed             bool
+	outDone               chan struct{}
 	rtcIn                 chan map[string]any
 	done                  chan struct{}
 	cancelDial            context.CancelFunc
@@ -383,6 +395,20 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 	if maxDelay < 250*time.Millisecond {
 		maxDelay = 250 * time.Millisecond
 	}
+	pingTimeout := opts.PingTimeout
+	if pingTimeout <= 0 {
+		pingTimeout = 12 * time.Second
+	}
+	if pingTimeout < 200*time.Millisecond {
+		pingTimeout = 200 * time.Millisecond
+	}
+	wakeProbeTimeout := opts.WakeProbeTimeout
+	if wakeProbeTimeout <= 0 {
+		wakeProbeTimeout = 3500 * time.Millisecond
+	}
+	if wakeProbeTimeout < 100*time.Millisecond {
+		wakeProbeTimeout = 100 * time.Millisecond
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -397,6 +423,9 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 		tickInterval:      time.Duration(tickMs) * time.Millisecond,
 		openSockets:       make(map[int]*wsClient),
 		socketOpenedAt:    make(map[int]time.Time),
+		pingDeadlines:     make(map[int]time.Time),
+		wakeProbeActive:   make(map[int]bool),
+		probeTimers:       make(map[int]*time.Timer),
 		connectingEps:     make(map[int]bool),
 		connectGens:       make(map[int]uint64),
 		nextConnectGen:    1,
@@ -411,6 +440,8 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 		resolvedEndpoints: endpoints,
 		autoReconnect:     !opts.DisableAutoReconnect,
 		maxReconnectDelay: maxDelay,
+		pingTimeout:       pingTimeout,
+		wakeProbeTimeout:  wakeProbeTimeout,
 		dialCtx:           roomCtx,
 		endpointRosters:   make(map[int][]string),
 		pendingInitial:    len(endpoints),
@@ -423,6 +454,9 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 		cancelDial:        cancelRoom,
 	}
 	r.eventCond = sync.NewCond(&r.eventMu)
+	r.outCond = sync.NewCond(&r.outMu)
+	r.outDone = make(chan struct{})
+	go r.outLoop()
 	r.emit(RoomEvent{Type: "connection_status", Status: &RoomConnectionStatus{State: "connecting", TotalEndpoints: len(endpoints)}})
 	if opts.Revocations != nil {
 		if opts.Identity != nil {
@@ -683,17 +717,25 @@ func (r *Room) emit(ev RoomEvent) {
 			r.eventDropped = 0
 			r.eventQueue = append(r.eventQueue, RoomEvent{Type: "events_dropped", Count: c})
 		}
-		if r.eventStateCnt >= maxRoomStateEvents && len(r.eventQueue) > 0 {
+		headEvicted := 0
+		for (r.eventStateCnt >= maxRoomStateEvents || len(r.eventQueue) >= maxRoomDataEvents+maxRoomStateEvents) && len(r.eventQueue) > 0 {
 			old := r.eventQueue[0]
 			r.eventQueue = r.eventQueue[1:]
 			if isRoomDataEvent(old.Type) {
 				r.eventDataCnt--
-				r.eventDropped++
+				headEvicted++
 			} else if old.Type == "events_dropped" {
-				r.eventDropped += old.Count
+				headEvicted += old.Count
 			} else {
 				r.eventStateCnt--
-				r.eventDropped++
+				headEvicted++
+			}
+		}
+		if headEvicted > 0 {
+			if len(r.eventQueue) > 0 && r.eventQueue[0].Type == "events_dropped" {
+				r.eventQueue[0].Count += headEvicted
+			} else {
+				r.eventQueue = append([]RoomEvent{{Type: "events_dropped", Count: headEvicted}}, r.eventQueue...)
 			}
 		}
 		r.eventQueue = append(r.eventQueue, ev)
@@ -701,6 +743,50 @@ func (r *Room) emit(ev RoomEvent) {
 	}
 	r.eventCond.Signal()
 	r.eventMu.Unlock()
+}
+
+const maxOutQueue = 4096
+
+func (r *Room) enqueueOut(fns []func()) {
+	if len(fns) == 0 {
+		return
+	}
+	r.outMu.Lock()
+	if r.outClosed {
+		r.outMu.Unlock()
+		return
+	}
+	avail := maxOutQueue - len(r.outQ)
+	if avail <= 0 {
+		r.outMu.Unlock()
+		return
+	}
+	if len(fns) > avail {
+		fns = fns[:avail]
+	}
+	r.outQ = append(r.outQ, fns...)
+	r.outCond.Signal()
+	r.outMu.Unlock()
+}
+
+func (r *Room) outLoop() {
+	defer close(r.outDone)
+	for {
+		r.outMu.Lock()
+		for len(r.outQ) == 0 && !r.outClosed {
+			r.outCond.Wait()
+		}
+		if len(r.outQ) == 0 && r.outClosed {
+			r.outMu.Unlock()
+			return
+		}
+		batch := r.outQ
+		r.outQ = nil
+		r.outMu.Unlock()
+		for _, fn := range batch {
+			fn()
+		}
+	}
 }
 
 func (r *Room) eventLoop() {
@@ -900,9 +986,21 @@ func (r *Room) attemptReconnect(idx int) {
 		delete(r.connectingEps, idx)
 		delete(r.connectingCancels, idx)
 		retry := !r.closed && r.autoReconnect && !r.fatalEps[idx] && r.openSockets[idx] == nil
+		allDown := !retry && !r.closed && len(r.openSockets) == 0 && r.pendingInitial == 0 && len(r.reconnectTimers) == 0 && len(r.connectingEps) == 0 && !r.wsClosedEmitted
+		if allDown {
+			r.wsClosedEmitted = true
+		}
+		hadFatal := len(r.fatalEps) > 0
 		r.mu.Unlock()
 		if retry {
 			r.scheduleReconnect(idx)
+		} else if allDown {
+			reason := "ws_closed"
+			if hadFatal {
+				reason = "relay_rejected"
+			}
+			r.emit(RoomEvent{Type: "connection_status", Status: &RoomConnectionStatus{State: "closed", Reason: reason}})
+			r.emit(RoomEvent{Type: "ws_closed"})
 		}
 		return
 	}
@@ -935,10 +1033,22 @@ func (r *Room) attemptReconnect(idx int) {
 		delete(r.connectingEps, idx)
 		delete(r.connectingCancels, idx)
 		retry := !r.closed && r.autoReconnect && !r.fatalEps[idx] && r.openSockets[idx] == nil
+		allDown := !retry && !r.closed && len(r.openSockets) == 0 && r.pendingInitial == 0 && len(r.reconnectTimers) == 0 && len(r.connectingEps) == 0 && !r.wsClosedEmitted
+		if allDown {
+			r.wsClosedEmitted = true
+		}
+		hadFatal := len(r.fatalEps) > 0
 		r.mu.Unlock()
 		_ = ws.Close()
 		if retry {
 			r.scheduleReconnect(idx)
+		} else if allDown {
+			reason := "ws_closed"
+			if hadFatal {
+				reason = "relay_rejected"
+			}
+			r.emit(RoomEvent{Type: "connection_status", Status: &RoomConnectionStatus{State: "closed", Reason: reason}})
+			r.emit(RoomEvent{Type: "ws_closed"})
 		}
 		return
 	}
@@ -957,10 +1067,64 @@ func (r *Room) attemptReconnect(idx int) {
 	go r.readLoop(idx, ws)
 }
 
+func (r *Room) clearPingStateLocked(idx int) {
+	delete(r.pingDeadlines, idx)
+	delete(r.wakeProbeActive, idx)
+	if tm := r.probeTimers[idx]; tm != nil {
+		tm.Stop()
+		delete(r.probeTimers, idx)
+	}
+}
+
+func (r *Room) armPingDeadline(idx int, ws *wsClient, isWakeProbe bool) {
+	r.mu.Lock()
+	if r.closed || r.openSockets[idx] != ws {
+		r.mu.Unlock()
+		return
+	}
+	timeout := r.pingTimeout
+	if isWakeProbe {
+		timeout = r.wakeProbeTimeout
+		r.wakeProbeActive[idx] = true
+	}
+	newDeadline := time.Now().Add(timeout)
+	if existing, ok := r.pingDeadlines[idx]; ok && !newDeadline.Before(existing) {
+		r.mu.Unlock()
+		return
+	}
+	r.pingDeadlines[idx] = newDeadline
+	if old := r.probeTimers[idx]; old != nil {
+		old.Stop()
+	}
+	var tm *time.Timer
+	tm = time.AfterFunc(timeout, func() {
+		r.mu.Lock()
+		if r.probeTimers[idx] != tm {
+			r.mu.Unlock()
+			return
+		}
+		delete(r.probeTimers, idx)
+		if r.closed || r.openSockets[idx] != ws {
+			r.mu.Unlock()
+			return
+		}
+		if _, ok := r.pingDeadlines[idx]; !ok {
+			r.mu.Unlock()
+			return
+		}
+		wasWake := r.wakeProbeActive[idx]
+		r.clearPingStateLocked(idx)
+		r.mu.Unlock()
+		r.handleEndpointClosedMode(idx, ws, wasWake)
+	})
+	r.probeTimers[idx] = tm
+	r.mu.Unlock()
+}
+
 // Wake clears paused fatal endpoint flags, forces immediate reconnects for endpoints
 // that were rejected (even if the relay kept the socket open), cancels stalled in-flight
-// connect attempts, pings live sockets, and reconnects any closed endpoints without
-// waiting for backoff timers.
+// connect attempts, pings live sockets with a short probe deadline, and reconnects any
+// closed endpoints without waiting for backoff timers.
 func (r *Room) Wake() {
 	r.mu.Lock()
 	if r.closed {
@@ -971,6 +1135,7 @@ func (r *Room) Wake() {
 	var cancels []context.CancelFunc
 	hadFatalRoster := false
 	for idx := range r.fatalEps {
+		r.clearPingStateLocked(idx)
 		if ws := r.openSockets[idx]; ws != nil {
 			fatalSocks = append(fatalSocks, ws)
 			delete(r.openSockets, idx)
@@ -1026,7 +1191,9 @@ func (r *Room) Wake() {
 	}
 	for _, se := range live {
 		if err := se.ws.SendText(`{"t":"ping"}`); err != nil {
-			r.handleEndpointClosed(se.idx, se.ws)
+			r.handleEndpointClosedMode(se.idx, se.ws, true)
+		} else {
+			r.armPingDeadline(se.idx, se.ws, true)
 		}
 	}
 	for _, idx := range reconnectIdxs {
@@ -1035,6 +1202,10 @@ func (r *Room) Wake() {
 }
 
 func (r *Room) handleEndpointClosed(idx int, wsRef *wsClient) {
+	r.handleEndpointClosedMode(idx, wsRef, false)
+}
+
+func (r *Room) handleEndpointClosedMode(idx int, wsRef *wsClient, immediateReconnect bool) {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -1044,6 +1215,7 @@ func (r *Room) handleEndpointClosed(idx int, wsRef *wsClient) {
 		r.mu.Unlock()
 		return
 	}
+	r.clearPingStateLocked(idx)
 	ws := r.openSockets[idx]
 	delete(r.openSockets, idx)
 	delete(r.socketOpenedAt, idx)
@@ -1051,20 +1223,45 @@ func (r *Room) handleEndpointClosed(idx int, wsRef *wsClient) {
 	if hadRoster {
 		delete(r.endpointRosters, idx)
 	}
-	sched := r.autoReconnect && !r.fatalEps[idx]
-	allDown := !sched && len(r.openSockets) == 0 && r.pendingInitial == 0 && len(r.reconnectTimers) == 0 && len(r.connectingEps) == 0 && !r.wsClosedEmitted
+	imm := immediateReconnect && !r.fatalEps[idx] && idx >= 0 && idx < len(r.resolvedEndpoints)
+	var cancel context.CancelFunc
+	emitReconn := false
+	total := len(r.resolvedEndpoints)
+	if imm {
+		if tm := r.reconnectTimers[idx]; tm != nil {
+			tm.Stop()
+			delete(r.reconnectTimers, idx)
+		}
+		cancel = r.connectingCancels[idx]
+		delete(r.connectingCancels, idx)
+		r.connectGens[idx] = r.nextConnectGen
+		r.nextConnectGen++
+		delete(r.connectingEps, idx)
+		r.reconnectAttempts[idx] = 0
+		emitReconn = len(r.openSockets) == 0
+	}
+	sched := !imm && r.autoReconnect && !r.fatalEps[idx]
+	allDown := !imm && !sched && len(r.openSockets) == 0 && r.pendingInitial == 0 && len(r.reconnectTimers) == 0 && len(r.connectingEps) == 0 && !r.wsClosedEmitted
 	if allDown {
 		r.wsClosedEmitted = true
 	}
 	hadFatal := len(r.fatalEps) > 0
 	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if ws != nil {
 		_ = ws.Close()
 	}
 	if hadRoster {
 		r.syncRoster()
 	}
-	if sched {
+	if imm {
+		if emitReconn {
+			r.emit(RoomEvent{Type: "connection_status", Status: &RoomConnectionStatus{State: "reconnecting", Attempt: 1, TotalEndpoints: total}})
+		}
+		go r.attemptReconnect(idx)
+	} else if sched {
 		r.scheduleReconnect(idx)
 	} else if allDown {
 		reason := "ws_closed"
@@ -1095,6 +1292,7 @@ func (r *Room) tickLoop() {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	lastPing := time.Now()
+	pingInterval := min(20*time.Second, r.pingTimeout*2)
 	for {
 		select {
 		case <-r.done:
@@ -1122,13 +1320,11 @@ func (r *Room) tickLoop() {
 								r.mu.Unlock()
 								r.dispatchCmdsLocked(raw, &deferred, &events, &checks)
 							}
-							r.feedMu.Unlock()
-							for _, fn := range deferred {
-								fn()
-							}
 							for _, ev := range events {
 								r.emit(ev)
 							}
+							r.enqueueOut(deferred)
+							r.feedMu.Unlock()
 							for _, vc := range checks {
 								if r.allowsDirect(vc.peerID, vc.identity) {
 									r.SetPeerDirectTrust(vc.peerID, true)
@@ -1139,7 +1335,7 @@ func (r *Room) tickLoop() {
 				}
 			}
 			r.feed(map[string]any{"type": "timer_tick"})
-			if time.Since(lastPing) >= 20*time.Second {
+			if time.Since(lastPing) >= pingInterval {
 				lastPing = time.Now()
 				r.mu.Lock()
 				now := time.Now()
@@ -1154,6 +1350,8 @@ func (r *Room) tickLoop() {
 				for idx, ws := range socks {
 					if err := ws.SendText(`{"t":"ping"}`); err != nil {
 						r.handleEndpointClosed(idx, ws)
+					} else {
+						r.armPingDeadline(idx, ws, false)
 					}
 				}
 			}
@@ -1173,7 +1371,26 @@ func (r *Room) handleWsText(idx int, raw string, wsRef *wsClient) {
 		return
 	}
 	t, _ := msg["t"].(string)
+	if t == "" {
+		t, _ = msg["type"].(string)
+	}
+	code, _ := msg["code"].(string)
+	isRateLimitedErr := t == "error" && (code == "rate-limited" || code == "app-rate-limited")
+	r.mu.Lock()
+	if r.closed || (wsRef != nil && r.openSockets[idx] != wsRef) {
+		r.mu.Unlock()
+		return
+	}
+	if !r.wakeProbeActive[idx] || t == "pong" || isRateLimitedErr {
+		r.clearPingStateLocked(idx)
+	}
+	r.mu.Unlock()
 	switch t {
+	case "pong":
+		r.mu.Lock()
+		r.reconnectAttempts[idx] = 0
+		r.mu.Unlock()
+		return
 	case "error":
 		code, _ := msg["code"].(string)
 		if code == "" {
@@ -1289,13 +1506,11 @@ func (r *Room) syncRoster() {
 	cp := r.unionRosterLocked()
 	r.mu.Unlock()
 	r.feedLocked(map[string]any{"type": "roster_update", "peers": cp}, &deferred, &events, &checks)
-	r.feedMu.Unlock()
-	for _, fn := range deferred {
-		fn()
-	}
 	for _, ev := range events {
 		r.emit(ev)
 	}
+	r.enqueueOut(deferred)
+	r.feedMu.Unlock()
 	for _, vc := range checks {
 		r.SetPeerDirectTrust(vc.peerID, r.allowsDirect(vc.peerID, vc.identity))
 	}
@@ -1307,15 +1522,15 @@ func (r *Room) feedChecked(input map[string]any) error {
 	var checks []verifiedCheck
 	r.feedMu.Lock()
 	err := r.feedLocked(input, &deferred, &events, &checks)
+	if err == nil {
+		for _, ev := range events {
+			r.emit(ev)
+		}
+		r.enqueueOut(deferred)
+	}
 	r.feedMu.Unlock()
 	if err != nil {
 		return err
-	}
-	for _, fn := range deferred {
-		fn()
-	}
-	for _, ev := range events {
-		r.emit(ev)
 	}
 	for _, vc := range checks {
 		r.SetPeerDirectTrust(vc.peerID, r.allowsDirect(vc.peerID, vc.identity))
@@ -1683,13 +1898,11 @@ func (r *Room) sendTo(op string, extra map[string]any) error {
 	} else {
 		r.dispatchCmdsLocked(raw, &deferred, &events, &checks)
 	}
-	r.feedMu.Unlock()
-	for _, fn := range deferred {
-		fn()
-	}
 	for _, ev := range events {
 		r.emit(ev)
 	}
+	r.enqueueOut(deferred)
+	r.feedMu.Unlock()
 	for _, vc := range checks {
 		if r.allowsDirect(vc.peerID, vc.identity) {
 			r.SetPeerDirectTrust(vc.peerID, true)
@@ -1910,26 +2123,6 @@ func (r *Room) PeerAllowDirect(peerID string) bool {
 	return out
 }
 
-func (r *Room) dispatchRaw(raw json.RawMessage) {
-	var deferred []func()
-	var events []RoomEvent
-	var checks []verifiedCheck
-	r.feedMu.Lock()
-	r.dispatchCmdsLocked(raw, &deferred, &events, &checks)
-	r.feedMu.Unlock()
-	for _, fn := range deferred {
-		fn()
-	}
-	for _, ev := range events {
-		r.emit(ev)
-	}
-	for _, vc := range checks {
-		if r.allowsDirect(vc.peerID, vc.identity) {
-			r.SetPeerDirectTrust(vc.peerID, true)
-		}
-	}
-}
-
 func (r *Room) runMediaCmdLocked(op string, args map[string]any, needEntropy bool) error {
 	r.mu.Lock()
 	h := r.handle
@@ -1946,16 +2139,14 @@ func (r *Room) runMediaCmdLocked(op string, args map[string]any, needEntropy boo
 	raw, err := invoke(op, args, needEntropy)
 	if err == nil {
 		r.dispatchCmdsLocked(raw, &deferred, &events, &checks)
+		for _, ev := range events {
+			r.emit(ev)
+		}
+		r.enqueueOut(deferred)
 	}
 	r.feedMu.Unlock()
 	if err != nil {
 		return err
-	}
-	for _, fn := range deferred {
-		fn()
-	}
-	for _, ev := range events {
-		r.emit(ev)
 	}
 	for _, vc := range checks {
 		if r.allowsDirect(vc.peerID, vc.identity) {
@@ -2104,9 +2295,11 @@ func (r *Room) MediaSafetyNumber() []string {
 }
 
 func (r *Room) Close() error {
+	r.feedMu.Lock()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
+		r.feedMu.Unlock()
 		return nil
 	}
 	r.closed = true
@@ -2136,12 +2329,26 @@ func (r *Room) Close() error {
 	r.cachedRevocationsJSON = cachedRev
 	r.hasCachedRevocations = hasCachedRev
 	r.mu.Unlock()
+	r.feedMu.Unlock()
 	r.eventMu.Lock()
 	r.eventClosed = true
 	if r.eventCond != nil {
 		r.eventCond.Broadcast()
 	}
 	r.eventMu.Unlock()
+	r.outMu.Lock()
+	r.outClosed = true
+	outDone := r.outDone
+	if r.outCond != nil {
+		r.outCond.Broadcast()
+	}
+	r.outMu.Unlock()
+	if outDone != nil {
+		select {
+		case <-outDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
 	if cancel != nil {
 		cancel()
 	}

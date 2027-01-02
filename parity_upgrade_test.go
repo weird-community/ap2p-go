@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -983,4 +984,286 @@ func TestParityDirectTrustWithdrawAndRegrantEventsBothRoles(t *testing.T) {
 		_ = rY.Close()
 		_ = sec.Close()
 	}
+}
+
+type mockDataRtcAdapter struct {
+	mu       sync.Mutex
+	paired   *mockDataRtcAdapter
+	owner    string
+	remote   string
+	cb       RtcCallbacks
+	hub      map[string]*mockDataRtcAdapter
+	hubMu    *sync.Mutex
+	offerSdp string
+	ansSdp   string
+}
+
+func (m *mockDataRtcAdapter) CreateOffer() { m.cb.OnLocalOffer(m.offerSdp) }
+func (m *mockDataRtcAdapter) CreateAnswer(string) {
+	m.hubMu.Lock()
+	peer := m.hub[m.remote+"->"+m.owner]
+	if peer != nil {
+		m.mu.Lock()
+		m.paired = peer
+		m.mu.Unlock()
+		peer.mu.Lock()
+		peer.paired = m
+		peer.mu.Unlock()
+	}
+	m.hubMu.Unlock()
+	m.cb.OnLocalAnswer(m.ansSdp)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		m.cb.OnDcOpen()
+		if peer != nil {
+			peer.cb.OnDcOpen()
+		}
+	}()
+}
+func (m *mockDataRtcAdapter) SetRemoteAnswer(string)               {}
+func (m *mockDataRtcAdapter) AddIceCandidate(*IceCandidatePayload) {}
+func (m *mockDataRtcAdapter) SendText(t string) {
+	m.mu.Lock()
+	p := m.paired
+	m.mu.Unlock()
+	if p != nil {
+		p.cb.OnDcText(t)
+	}
+}
+func (m *mockDataRtcAdapter) SendBinary(d []byte) {
+	m.mu.Lock()
+	p := m.paired
+	m.mu.Unlock()
+	if p != nil {
+		cp := append([]byte(nil), d...)
+		p.cb.OnDcBinary(cp)
+	}
+}
+func (m *mockDataRtcAdapter) Close() {}
+
+func TestParitySilentRelayWakeProbeFifoEventsAndDskeyRotation(t *testing.T) {
+	relay := startParityRelay(t, "", false)
+	targetPort := strings.TrimPrefix(strings.TrimSuffix(relay.url, "/ws"), "ws://")
+
+	var blackhole atomic.Bool
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	fwdURL := "ws://" + ln.Addr().String() + "/ws"
+	var fwdMu sync.Mutex
+	var fwdConns []net.Conn
+	cutFwd := func() {
+		fwdMu.Lock()
+		list := fwdConns
+		fwdConns = nil
+		fwdMu.Unlock()
+		for _, c := range list {
+			_ = c.Close()
+		}
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(client net.Conn) {
+				up, err := net.Dial("tcp", targetPort)
+				if err != nil {
+					_ = client.Close()
+					return
+				}
+				fwdMu.Lock()
+				fwdConns = append(fwdConns, client, up)
+				fwdMu.Unlock()
+				done := make(chan struct{}, 2)
+				pipe := func(src, dst net.Conn) {
+					buf := make([]byte, 4096)
+					for {
+						n, err := src.Read(buf)
+						if n > 0 && !blackhole.Load() {
+							if _, werr := dst.Write(buf[:n]); werr != nil {
+								break
+							}
+						}
+						if err != nil {
+							break
+						}
+					}
+					done <- struct{}{}
+				}
+				go pipe(client, up)
+				go pipe(up, client)
+				<-done
+				_ = client.Close()
+				_ = up.Close()
+			}(c)
+		}
+	}()
+
+	cfg, _ := NewNamespaceConfig("parity-go-v014", "", "")
+	defer func() { _ = cfg.Close() }()
+
+	// 1) Silent blackholed relay detected quickly by Wake() probe.
+	sec, _ := GenerateRoomSecret()
+	rA, err := ConnectRoom(context.Background(), RoomOptions{
+		Config: cfg, Secret: sec, WsURL: fwdURL,
+		IPPrivacy: IpPrivacyWsOnly, PingTimeout: 500 * time.Millisecond, WakeProbeTimeout: 250 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rB, err := ConnectRoom(context.Background(), RoomOptions{
+		Config: cfg, Secret: sec, WsURL: relay.url, IPPrivacy: IpPrivacyWsOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sA, sB []RoomEvent
+	waitEvent(t, rA.Events(), &sA, func(e RoomEvent) bool { return e.Type == "peer_verified" && e.PeerID == rB.PeerID }, 4*time.Second)
+	sA = nil
+	// 1a) Passive ping timeout WITHOUT Wake() (PingTimeout=500ms => pingInterval=1s).
+	blackhole.Store(true)
+	waitEvent(t, rA.Events(), &sA, func(e RoomEvent) bool { return e.Type == "connection_status" && e.Status != nil && e.Status.State == "reconnecting" }, 3500*time.Millisecond)
+	blackhole.Store(false)
+	waitEvent(t, rA.Events(), &sA, func(e RoomEvent) bool { return e.Type == "connection_status" && e.Status != nil && e.Status.State == "joined" }, 4*time.Second)
+	waitEvent(t, rA.Events(), &sA, func(e RoomEvent) bool { return e.Type == "peer_verified" && e.PeerID == rB.PeerID }, 4*time.Second)
+	sA = nil
+	// 1b) Active Wake() probe detects silent blackhole quickly.
+	blackhole.Store(true)
+	t0 := time.Now()
+	rA.Wake()
+	waitEvent(t, rA.Events(), &sA, func(e RoomEvent) bool { return e.Type == "connection_status" && e.Status != nil && e.Status.State == "reconnecting" }, 2500*time.Millisecond)
+	if time.Since(t0) > 2*time.Second {
+		t.Fatalf("wake probe took too long: %v", time.Since(t0))
+	}
+	blackhole.Store(false)
+	waitEvent(t, rA.Events(), &sA, func(e RoomEvent) bool { return e.Type == "connection_status" && e.Status != nil && e.Status.State == "joined" }, 4*time.Second)
+	waitEvent(t, rA.Events(), &sA, func(e RoomEvent) bool { return e.Type == "peer_verified" && e.PeerID == rB.PeerID }, 4*time.Second)
+	if err := rA.SendJSONTo(rB.PeerID, map[string]any{"after": "wake"}); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, rB.Events(), &sB, func(e RoomEvent) bool { return e.Type == "message" && strings.Contains(string(e.Payload), "wake") }, 4*time.Second)
+	_ = rA.Close()
+	_ = rB.Close()
+	_ = sec.Close()
+
+	// 2) Slow consumer FIFO causal ordering across disconnect + reconnect with same peer ID.
+	sec2, _ := GenerateRoomSecret()
+	fixedB := "000000000000000000000000000000ba"
+	rA2, err := ConnectRoom(context.Background(), RoomOptions{Config: cfg, Secret: sec2, WsURL: relay.url, IPPrivacy: IpPrivacyWsOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rBReconn, err := ConnectRoom(context.Background(), RoomOptions{Config: cfg, Secret: sec2, WsURL: fwdURL, PeerID: fixedB, IPPrivacy: IpPrivacyWsOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sBReconn []RoomEvent
+	waitEvent(t, rBReconn.Events(), &sBReconn, func(e RoomEvent) bool { return e.Type == "peer_verified" && e.PeerID == rA2.PeerID }, 4*time.Second)
+	time.Sleep(50 * time.Millisecond)
+	_ = rBReconn.SendJSON(map[string]any{"seq": 1})
+	_ = rBReconn.SendJSON(map[string]any{"seq": 2})
+	time.Sleep(150 * time.Millisecond)
+	cutFwd()
+	time.Sleep(100 * time.Millisecond)
+	sBReconn = nil
+	rBReconn.Wake()
+	waitEvent(t, rBReconn.Events(), &sBReconn, func(e RoomEvent) bool { return e.Type == "peer_verified" && e.PeerID == rA2.PeerID }, 4*time.Second)
+	time.Sleep(50 * time.Millisecond)
+	_ = rBReconn.SendJSON(map[string]any{"seq": 3})
+	time.Sleep(200 * time.Millisecond)
+	var order []string
+	drainDone := false
+	for !drainDone {
+		select {
+		case e := <-rA2.Events():
+			switch {
+			case e.Type == "peer_verified" && e.PeerID == fixedB:
+				order = append(order, "V")
+			case e.Type == "peer_left" && e.PeerID == fixedB:
+				order = append(order, "L")
+			case e.Type == "message":
+				if strings.Contains(string(e.Payload), "1") {
+					order = append(order, "M1")
+				} else if strings.Contains(string(e.Payload), "2") {
+					order = append(order, "M2")
+				} else if strings.Contains(string(e.Payload), "3") {
+					order = append(order, "M3")
+				}
+			}
+		case <-time.After(150 * time.Millisecond):
+			drainDone = true
+		}
+	}
+	want := "V,M1,M2,L,V,M3"
+	if strings.Join(order, ",") != want {
+		t.Fatalf("expected FIFO causal order %s, got %s", want, strings.Join(order, ","))
+	}
+	_ = rA2.Close()
+	_ = rBReconn.Close()
+	_ = sec2.Close()
+
+	// 3) dskey rotation over DataChannel with skey_rotate_frames = 2 delivers 8/8 binary frames.
+	offerSdp := "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 54321 typ host\r\n"
+	ansSdp := "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 54322 typ host\r\n"
+	sec3, _ := GenerateRoomSecret()
+	idA, idB := "000000000000000000000000000000aa", "000000000000000000000000000000bb"
+	var hubMu sync.Mutex
+	hub := map[string]*mockDataRtcAdapter{}
+	mk := func(owner string) RtcFactory {
+		return func(remote, _ string, _, _ bool, cb RtcCallbacks) RtcPeerAdapter {
+			a := &mockDataRtcAdapter{owner: owner, remote: remote, cb: cb, hub: hub, hubMu: &hubMu, offerSdp: offerSdp, ansSdp: ansSdp}
+			hubMu.Lock()
+			hub[owner+"->"+remote] = a
+			hubMu.Unlock()
+			return a
+		}
+	}
+	rA3, err := ConnectRoom(context.Background(), RoomOptions{
+		Config: cfg, Secret: sec3, WsURL: relay.url, PeerID: idA,
+		IPPrivacy: IpPrivacyTrustedDirect, LimitsJSON: `{"skey_rotate_frames":2}`,
+		RtcFactory: mk(idA), AllowsDirect: func(string, *Fingerprint) bool { return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rB3, err := ConnectRoom(context.Background(), RoomOptions{
+		Config: cfg, Secret: sec3, WsURL: relay.url, PeerID: idB,
+		IPPrivacy: IpPrivacyTrustedDirect, LimitsJSON: `{"skey_rotate_frames":2}`,
+		RtcFactory: mk(idB), AllowsDirect: func(string, *Fingerprint) bool { return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sA3, sB3 []RoomEvent
+	waitEvent(t, rA3.Events(), &sA3, func(e RoomEvent) bool { return e.Type == "peer_transport_changed" && e.Transport == PeerTransportDirectRTC }, 4*time.Second)
+	waitEvent(t, rB3.Events(), &sB3, func(e RoomEvent) bool { return e.Type == "peer_transport_changed" && e.Transport == PeerTransportDirectRTC }, 4*time.Second)
+	for i := 0; i < 8; i++ {
+		if err := rA3.SendBinaryTo(idB, []byte{byte(i), 1, 2, 3, 4, 5, 6, 7, 8, 9}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := make([]byte, 0, 8)
+	dl := time.After(3 * time.Second)
+	for len(got) < 8 {
+		select {
+		case e := <-rB3.Events():
+			if e.Type == "binary" && len(e.Data) > 0 {
+				got = append(got, e.Data[0])
+			}
+		case <-dl:
+			t.Fatalf("timed out waiting for rotated dskey frames: got %v", got)
+		}
+	}
+	for i := 0; i < 8; i++ {
+		if got[i] != byte(i) {
+			t.Fatalf("unexpected frame order: got %v", got)
+		}
+	}
+	_ = rA3.Close()
+	_ = rB3.Close()
+	_ = sec3.Close()
 }
