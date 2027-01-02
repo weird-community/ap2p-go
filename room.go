@@ -790,7 +790,7 @@ func (r *Room) emitJoinedStatus() {
 	})
 }
 
-func (r *Room) refreshPeerTransport(remote string) {
+func (r *Room) refreshPeerTransport(remote string, events *[]RoomEvent) {
 	r.mu.Lock()
 	h := r.handle
 	closed := r.closed
@@ -820,7 +820,12 @@ func (r *Room) refreshPeerTransport(remote string) {
 	}
 	r.mu.Unlock()
 	if changed {
-		r.emit(RoomEvent{Type: "peer_transport_changed", PeerID: remote, Transport: t})
+		ev := RoomEvent{Type: "peer_transport_changed", PeerID: remote, Transport: t}
+		if events != nil {
+			*events = append(*events, ev)
+		} else {
+			r.emit(ev)
+		}
 	}
 }
 
@@ -1358,7 +1363,7 @@ func (r *Room) feedLocked(input map[string]any, deferred *[]func(), events *[]Ro
 	r.dispatchCmdsLocked(raw, deferred, events, checks)
 	if it, _ := input["type"].(string); it == "dc_open" || it == "dc_closed" {
 		if pid, _ := input["peer_id"].(string); pid != "" {
-			r.refreshPeerTransport(pid)
+			r.refreshPeerTransport(pid, events)
 		}
 	}
 	return nil
@@ -1558,6 +1563,7 @@ func (r *Room) dispatchCmdsLocked(raw json.RawMessage, deferred *[]func(), event
 			if a != nil {
 				*deferred = append(*deferred, func() { a.Close() })
 			}
+			r.refreshPeerTransport(cmd.PeerID, events)
 		case "emit_peer_verified":
 			if r.revocations != nil && cmd.Identity != nil {
 				r.exportRevocationsMirror()
@@ -1573,7 +1579,7 @@ func (r *Room) dispatchCmdsLocked(raw json.RawMessage, deferred *[]func(), event
 			r.mu.Unlock()
 			*events = append(*events, RoomEvent{Type: "peer_verified", PeerID: cmd.PeerID, Identity: cmd.Identity, PublicKeys: pks, Delegation: cmd.Delegation})
 			*checks = append(*checks, verifiedCheck{peerID: cmd.PeerID, identity: cmd.Identity})
-			r.refreshPeerTransport(cmd.PeerID)
+			r.refreshPeerTransport(cmd.PeerID, events)
 		case "emit_identity_revoked":
 			if r.revocations != nil {
 				r.exportRevocationsMirror()
@@ -1599,7 +1605,7 @@ func (r *Room) dispatchCmdsLocked(raw json.RawMessage, deferred *[]func(), event
 			*events = append(*events, RoomEvent{Type: "assembly_dropped", PeerID: cmd.From, ID: cmd.ID, Reason: cmd.Reason})
 		case "emit_direct_policy_changed":
 			*events = append(*events, RoomEvent{Type: "direct_policy_changed", PeerID: cmd.PeerID, AllowDirect: cmd.AllowDirect})
-			r.refreshPeerTransport(cmd.PeerID)
+			r.refreshPeerTransport(cmd.PeerID, events)
 		case "emit_media_epoch_changed":
 			*events = append(*events, RoomEvent{Type: "media_epoch_changed", PeerID: cmd.PeerID, Epoch: cmd.Epoch, Gen: cmd.Gen, PurgePrior: cmd.PurgePrior})
 		case "emit_media_signal":

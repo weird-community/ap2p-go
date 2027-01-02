@@ -818,3 +818,169 @@ func TestParityCancelledConnectContextAndBackoffCap(t *testing.T) {
 		t.Fatalf("expected capped 30s backoff base, got %v", base)
 	}
 }
+
+type mockRetrustAdapter struct {
+	mu       sync.Mutex
+	closed   bool
+	paired   *mockRetrustAdapter
+	owner    string
+	remote   string
+	cb       RtcCallbacks
+	hub      map[string]*mockRetrustAdapter
+	hubMu    *sync.Mutex
+	offerSdp string
+	ansSdp   string
+}
+
+func (m *mockRetrustAdapter) CreateOffer() {
+	m.mu.Lock()
+	c := m.closed
+	m.mu.Unlock()
+	if !c {
+		m.cb.OnLocalOffer(m.offerSdp)
+	}
+}
+func (m *mockRetrustAdapter) CreateAnswer(string) {
+	m.mu.Lock()
+	c := m.closed
+	m.mu.Unlock()
+	if c {
+		return
+	}
+	m.hubMu.Lock()
+	peer := m.hub[m.remote+"->"+m.owner]
+	if peer != nil {
+		peer.mu.Lock()
+		pc := peer.closed
+		if !pc {
+			m.mu.Lock()
+			m.paired = peer
+			m.mu.Unlock()
+			peer.paired = m
+		}
+		peer.mu.Unlock()
+	}
+	m.hubMu.Unlock()
+	m.cb.OnLocalAnswer(m.ansSdp)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		m.mu.Lock()
+		c2 := m.closed
+		m.mu.Unlock()
+		if c2 {
+			return
+		}
+		m.cb.OnDcOpen()
+		if peer != nil {
+			m.hubMu.Lock()
+			stillCurrent := m.hub[m.remote+"->"+m.owner] == peer
+			m.hubMu.Unlock()
+			if stillCurrent {
+				peer.mu.Lock()
+				pc := peer.closed
+				peer.mu.Unlock()
+				if !pc {
+					peer.cb.OnDcOpen()
+				}
+			}
+		}
+	}()
+}
+func (m *mockRetrustAdapter) SetRemoteAnswer(string)              {}
+func (m *mockRetrustAdapter) AddIceCandidate(*IceCandidatePayload) {}
+func (m *mockRetrustAdapter) SendText(string)                     {}
+func (m *mockRetrustAdapter) SendBinary([]byte)                   {}
+func (m *mockRetrustAdapter) Close() {
+	m.mu.Lock()
+	was := m.closed
+	m.closed = true
+	peer := m.paired
+	m.paired = nil
+	m.mu.Unlock()
+	if was {
+		return
+	}
+	m.hubMu.Lock()
+	if m.hub[m.owner+"->"+m.remote] == m {
+		delete(m.hub, m.owner+"->"+m.remote)
+	}
+	m.hubMu.Unlock()
+	if peer != nil {
+		go func() {
+			time.Sleep(5 * time.Millisecond)
+			m.hubMu.Lock()
+			stillCurrent := m.hub[m.remote+"->"+m.owner] == peer
+			m.hubMu.Unlock()
+			if !stillCurrent {
+				return
+			}
+			peer.mu.Lock()
+			pc := peer.closed
+			peer.mu.Unlock()
+			if !pc {
+				peer.cb.OnDcClosed()
+			}
+		}()
+	}
+}
+
+func TestParityDirectTrustWithdrawAndRegrantEventsBothRoles(t *testing.T) {
+	offerSdp := "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 54321 typ host\r\n"
+	ansSdp := "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 54322 typ host\r\n"
+	relay := startParityRelay(t, "", false)
+	cfg, _ := NewNamespaceConfig("parity-go-retrust", "", "")
+	defer func() { _ = cfg.Close() }()
+
+	for _, xIsOfferer := range []bool{true, false} {
+		sec, _ := GenerateRoomSecret()
+		idX, idY := "0000000000000000000000000000001a", "0000000000000000000000000000002b"
+		if !xIsOfferer {
+			idX, idY = idY, idX
+		}
+		var hubMu sync.Mutex
+		hub := map[string]*mockRetrustAdapter{}
+		mk := func(owner string) RtcFactory {
+			return func(remote, _ string, _, _ bool, cb RtcCallbacks) RtcPeerAdapter {
+				a := &mockRetrustAdapter{owner: owner, remote: remote, cb: cb, hub: hub, hubMu: &hubMu, offerSdp: offerSdp, ansSdp: ansSdp}
+				hubMu.Lock()
+				hub[owner+"->"+remote] = a
+				hubMu.Unlock()
+				return a
+			}
+		}
+		rX, err := ConnectRoom(context.Background(), RoomOptions{
+			Config: cfg, Secret: sec, WsURL: relay.url, PeerID: idX,
+			IPPrivacy: IpPrivacyTrustedDirect, HasTurnServers: false, RtcFactory: mk(idX),
+			AllowsDirect: func(string, *Fingerprint) bool { return true },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rY, err := ConnectRoom(context.Background(), RoomOptions{
+			Config: cfg, Secret: sec, WsURL: relay.url, PeerID: idY,
+			IPPrivacy: IpPrivacyTrustedDirect, HasTurnServers: false, RtcFactory: mk(idY),
+			AllowsDirect: func(string, *Fingerprint) bool { return true },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sX, sY []RoomEvent
+		waitEvent(t, rX.Events(), &sX, func(e RoomEvent) bool { return e.Type == "peer_transport_changed" && e.PeerID == idY && e.Transport == PeerTransportSignaling }, 4*time.Second)
+		waitEvent(t, rX.Events(), &sX, func(e RoomEvent) bool { return e.Type == "peer_transport_changed" && e.PeerID == idY && e.Transport == PeerTransportDirectRTC }, 4*time.Second)
+		waitEvent(t, rY.Events(), &sY, func(e RoomEvent) bool { return e.Type == "peer_transport_changed" && e.PeerID == idX && e.Transport == PeerTransportSignaling }, 4*time.Second)
+		waitEvent(t, rY.Events(), &sY, func(e RoomEvent) bool { return e.Type == "peer_transport_changed" && e.PeerID == idX && e.Transport == PeerTransportDirectRTC }, 4*time.Second)
+
+		rX.SetPeerDirectTrust(idY, false)
+		waitEvent(t, rX.Events(), &sX, func(e RoomEvent) bool { return e.Type == "peer_transport_changed" && e.PeerID == idY && e.Transport == PeerTransportSignaling }, 4*time.Second)
+		waitEvent(t, rY.Events(), &sY, func(e RoomEvent) bool { return e.Type == "peer_transport_changed" && e.PeerID == idX && e.Transport == PeerTransportSignaling }, 4*time.Second)
+
+		time.Sleep(700 * time.Millisecond)
+		rX.SetPeerDirectTrust(idY, true)
+		waitEvent(t, rX.Events(), &sX, func(e RoomEvent) bool { return e.Type == "peer_transport_changed" && e.PeerID == idY && e.Transport == PeerTransportDirectRTC }, 4*time.Second)
+		waitEvent(t, rY.Events(), &sY, func(e RoomEvent) bool { return e.Type == "peer_transport_changed" && e.PeerID == idX && e.Transport == PeerTransportDirectRTC }, 4*time.Second)
+
+		_ = rX.Close()
+		_ = rY.Close()
+		_ = sec.Close()
+	}
+}
