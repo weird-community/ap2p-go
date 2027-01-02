@@ -369,10 +369,27 @@ pub extern "C" fn ap2p_invoke(req_id: u32) -> u32 {
 }
 
 #[inline(never)]
+fn msg2(a: &str, b: &str) -> String {
+    let mut s = String::with_capacity(a.len() + b.len());
+    s.push_str(a);
+    s.push_str(b);
+    s
+}
+
+#[inline(never)]
+fn msg3(a: &str, b: &str, c: &str) -> String {
+    let mut s = String::with_capacity(a.len() + b.len() + c.len());
+    s.push_str(a);
+    s.push_str(b);
+    s.push_str(c);
+    s
+}
+
+#[inline(never)]
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("missing string arg '{key}'"))
+        .ok_or_else(|| msg3("missing string arg '", key, "'"))
 }
 
 #[inline(never)]
@@ -384,15 +401,15 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 fn req_u32(args: &Value, key: &str) -> Result<u32, String> {
     args.get(key)
         .and_then(Value::as_u64)
-        .ok_or_else(|| format!("missing u32 arg '{key}'"))
-        .and_then(|v| u32::try_from(v).map_err(|_| format!("arg '{key}' out of u32 range")))
+        .ok_or_else(|| msg3("missing u32 arg '", key, "'"))
+        .and_then(|v| u32::try_from(v).map_err(|_| msg3("arg '", key, "' out of u32 range")))
 }
 
 #[inline(never)]
 fn req_u64(args: &Value, key: &str) -> Result<u64, String> {
     args.get(key)
         .and_then(Value::as_u64)
-        .ok_or_else(|| format!("missing u64 arg '{key}'"))
+        .ok_or_else(|| msg3("missing u64 arg '", key, "'"))
 }
 
 #[inline(never)]
@@ -400,7 +417,7 @@ fn opt_str_strict<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, Str
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(format!("invalid string arg '{key}'")),
+        Some(_) => Err(msg3("invalid string arg '", key, "'")),
     }
 }
 
@@ -411,7 +428,7 @@ fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
         Some(v) => v
             .as_u64()
             .map(Some)
-            .ok_or_else(|| format!("invalid u64 arg '{key}'")),
+            .ok_or_else(|| msg3("invalid u64 arg '", key, "'")),
     }
 }
 
@@ -421,7 +438,7 @@ fn opt_u32(args: &Value, key: &str) -> Result<Option<u32>, String> {
         None => Ok(None),
         Some(v) => u32::try_from(v)
             .map(Some)
-            .map_err(|_| format!("arg '{key}' out of u32 range")),
+            .map_err(|_| msg3("arg '", key, "' out of u32 range")),
     }
 }
 
@@ -429,7 +446,7 @@ fn opt_u32(args: &Value, key: &str) -> Result<Option<u32>, String> {
 fn req_bool(args: &Value, key: &str) -> Result<bool, String> {
     args.get(key)
         .and_then(Value::as_bool)
-        .ok_or_else(|| format!("missing bool arg '{key}'"))
+        .ok_or_else(|| msg3("missing bool arg '", key, "'"))
 }
 
 #[inline(never)]
@@ -438,13 +455,19 @@ fn req_bytes(args: &Value, key: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     STANDARD
         .decode(s)
         .map(Zeroizing::new)
-        .map_err(|e| format!("bad base64 arg '{key}': {e}"))
+        .map_err(|e| msg3("bad base64 arg '", key, &msg2("': ", &e.to_string())))
+}
+
+#[inline(never)]
+fn exact_into(bytes: &[u8], out: &mut [u8], label: &str) -> Result<(), String> {
+    exact_check(bytes, out.len(), label)?;
+    out.copy_from_slice(bytes);
+    Ok(())
 }
 
 fn exact<const N: usize>(bytes: &[u8], label: &str) -> Result<[u8; N], String> {
-    exact_check(bytes, N, label)?;
     let mut out = [0u8; N];
-    out.copy_from_slice(bytes);
+    exact_into(bytes, &mut out, label)?;
     Ok(out)
 }
 
@@ -633,7 +656,7 @@ fn get_sframe_receiver_mut<'a>(h: &'a mut HandleTable, a: &Value) -> Result<&'a 
 
 #[inline(never)]
 fn decode_b64_leaves(s: &str) -> Result<Vec<Vec<u8>>, String> {
-    let list: Vec<String> = serde_json::from_str(s).map_err(d_json)?;
+    let list: Vec<String> = from_json(s)?;
     list.into_iter()
         .map(|item| STANDARD.decode(item).map_err(d_b64))
         .collect()
@@ -649,7 +672,7 @@ fn get_kem_ref(h: &HandleTable, id: u32) -> Result<&EphemeralRoomKem, String> {
 
 #[inline(never)]
 fn parse_poll_items(items_json: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let val: Value = serde_json::from_str(items_json).map_err(d_json)?;
+    let val: Value = str_to_val(items_json)?;
     let arr = val
         .as_array()
         .ok_or_else(|| "items_json must be array".to_string())?;
@@ -1016,7 +1039,7 @@ fn handle_json(id: u32) -> Value {
 
 #[inline(never)]
 fn inv_handle(kind: &str) -> String {
-    format!("invalid {kind} handle")
+    msg3("invalid ", kind, " handle")
 }
 
 #[inline(never)]
@@ -1035,14 +1058,47 @@ fn d_b64(e: base64::DecodeError) -> String {
 }
 
 #[inline(never)]
+fn parse_rk_b64url(a: &Value) -> Result<[u8; XWING_PUB_LEN], String> {
+    let rk_bytes = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(req_str(a, "rk_b64url")?)
+            .map_err(|e| msg2("bad rk_b64url: ", &e.to_string()))?,
+    );
+    exact(&rk_bytes, "rk_b64url")
+}
+
+#[inline(never)]
+fn opt_bundle_id(a: &Value) -> Result<Option<BundleIdentity>, String> {
+    match opt_str(a, "my_id_json") {
+        Some(s) => Ok(Some(from_json::<BundleIdentity>(s)?)),
+        None => Ok(None),
+    }
+}
+
+#[inline(never)]
+fn req_public_bundle(a: &Value) -> Result<PublicBundle, String> {
+    from_json(req_str(a, "their_bundle_json")?)
+}
+
+#[inline(never)]
+fn opt_rev_handle<'a>(h: &'a HandleTable, a: &Value) -> Result<Option<&'a RevocationStore>, String> {
+    match opt_u32(a, "revocations")? {
+        Some(rh) if rh > 0 => Ok(Some(get_revocations(h, rh)?)),
+        _ => Ok(None),
+    }
+}
+
+#[inline(never)]
 fn str_to_val(s: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(d_json)
 }
 
-#[inline(never)]
+fn from_json<T: serde::de::DeserializeOwned>(s: &str) -> Result<T, String> {
+    serde_json::from_value(str_to_val(s)?).map_err(d_json)
+}
+
 fn to_val_json<T: serde::Serialize>(v: &T) -> Result<Value, String> {
-    let s = serde_json::to_string(v).map_err(d_json)?;
-    str_to_val(&s)
+    serde_json::to_value(v).map_err(d_json)
 }
 
 #[inline(never)]
@@ -1104,9 +1160,7 @@ fn dispatch_room(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededRng)
             let privacy = parse_ip_privacy(req_str(a, "ip_privacy")?)?;
             let has_turn = req_bool(a, "has_turn_servers")?;
             let limits: RoomLimits = match opt_str(a, "limits_json") {
-                Some(ls) if !ls.trim().is_empty() => {
-                    serde_json::from_str(ls).map_err(d_json)?
-                }
+                Some(ls) if !ls.trim().is_empty() => from_json(ls)?,
                 _ => RoomLimits::default(),
             };
             let now_ms = req_u64(a, "now_ms")?;
@@ -1121,20 +1175,18 @@ fn dispatch_room(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededRng)
                 now_ms,
                 rng,
             )
-            .map_err(|e| e.to_string())?;
-            Ok(json!({
-                "handle": h.insert(Handle::Room(engine)),
-            }))
+            .map_err(d_core)?;
+            Ok(handle_json(h.insert(Handle::Room(engine))))
         }
 
         "info" => {
             let r = get_room(h, a)?;
-            Ok(json!({
-                "room_id": r.room_id(),
-                "pubsub_topic": r.pubsub_topic(),
-                "self_peer_id": r.self_peer_id(),
-                "recommended_tick_ms": r.recommended_tick_ms(),
-            }))
+            Ok(make_obj(&mut [
+                ("room_id", vs(r.room_id())),
+                ("pubsub_topic", vs(r.pubsub_topic())),
+                ("self_peer_id", vs(r.self_peer_id())),
+                ("recommended_tick_ms", Value::Number(r.recommended_tick_ms().into())),
+            ]))
         }
 
         "verified_peers" => {
@@ -1183,8 +1235,7 @@ fn dispatch_room(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededRng)
         "send_json_to" => {
             let now_ms = req_u64(a, "now_ms")?;
             let to = req_str(a, "to")?.to_string();
-            let payload: Value =
-                serde_json::from_str(req_str(a, "payload_json")?).map_err(d_json)?;
+            let payload: Value = str_to_val(req_str(a, "payload_json")?)?;
             let r = get_room_mut(h, a)?;
             let cmds = r
                 .send_json_to(now_ms, rng, &to, payload)
@@ -1380,7 +1431,7 @@ fn dispatch_room(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededRng)
             Ok(parse_cmd_list(out_cmds))
         }
 
-        _ => Err(format!("unknown op: room_{sub}")),
+        _ => Err(msg2("unknown op: room_", sub)),
     }
 }
 
@@ -1390,19 +1441,10 @@ fn dispatch_session(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededR
         "begin" => {
             let c = get_cfg(h, req_u32(a, "config")?)?;
             let me = get_bundle(h, req_u32(a, "me")?)?;
-            let my_id = match opt_str(a, "my_id_json") {
-                Some(s) => {
-                    Some(serde_json::from_str::<BundleIdentity>(s).map_err(d_json)?)
-                }
-                None => None,
-            };
-            let their: PublicBundle = serde_json::from_str(req_str(a, "their_bundle_json")?)
-                .map_err(|e| e.to_string())?;
+            let my_id = opt_bundle_id(a)?;
+            let their = req_public_bundle(a)?;
             let now = Some(req_u64(a, "now_unix_s")?);
-            let rev = match opt_u32(a, "revocations")? {
-                Some(rh) if rh > 0 => Some(get_revocations(h, rh)?),
-                _ => None,
-            };
+            let rev = opt_rev_handle(h, a)?;
             let s = Session::begin_at(&c, me, my_id, &their, req_str(a, "context")?, now, rev, rng)
                 .ok_or_else(|| "session begin failed".to_string())?;
             Ok(handle_json(h.insert(Handle::Session(s))))
@@ -1411,14 +1453,8 @@ fn dispatch_session(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededR
         "begin_with_seeds" => {
             let c = get_cfg(h, req_u32(a, "config")?)?;
             let me = get_bundle(h, req_u32(a, "me")?)?;
-            let my_id = match opt_str(a, "my_id_json") {
-                Some(s) => {
-                    Some(serde_json::from_str::<BundleIdentity>(s).map_err(d_json)?)
-                }
-                None => None,
-            };
-            let their: PublicBundle = serde_json::from_str(req_str(a, "their_bundle_json")?)
-                .map_err(|e| e.to_string())?;
+            let my_id = opt_bundle_id(a)?;
+            let their = req_public_bundle(a)?;
             let seeds = BeginSeeds {
                 ek: exact(&req_bytes(a, "ek")?, "ek")?,
                 xw_encap: exact(&req_bytes(a, "xw_encap")?, "xw_encap")?,
@@ -1435,18 +1471,10 @@ fn dispatch_session(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededR
         "accept" => {
             let c = get_cfg(h, req_u32(a, "config")?)?;
             let me = get_bundle(h, req_u32(a, "me")?)?;
-            let my_id = match opt_str(a, "my_id_json") {
-                Some(s) => {
-                    Some(serde_json::from_str::<BundleIdentity>(s).map_err(d_json)?)
-                }
-                None => None,
-            };
+            let my_id = opt_bundle_id(a)?;
             let env = req_bytes(a, "envelope")?;
             let now = Some(req_u64(a, "now_unix_s")?);
-            let rev = match opt_u32(a, "revocations")? {
-                Some(rh) if rh > 0 => Some(get_revocations(h, rh)?),
-                _ => None,
-            };
+            let rev = opt_rev_handle(h, a)?;
             let Some((s, pt)) =
                 Session::accept_at(&c, me, my_id, &env, req_str(a, "context")?, now, rev)
             else {
@@ -1485,10 +1513,7 @@ fn dispatch_session(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededR
             let rev_h = opt_u32(a, "revocations")?;
             let sh = req_u32(a, "handle")?;
             let target = match (opt_str(a, "their_bundle_json"), opt_str(a, "context")) {
-                (Some(b), Some(ctx)) => Some((
-                    serde_json::from_str::<PublicBundle>(b).map_err(d_json)?,
-                    ctx.to_string(),
-                )),
+                (Some(b), Some(ctx)) => Some((from_json::<PublicBundle>(b)?, ctx.to_string())),
                 _ => None,
             };
             let valid = match rev_h {
@@ -1512,10 +1537,7 @@ fn dispatch_session(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededR
             let pt = req_bytes(a, "plaintext")?;
             let nonce: [u8; 16] = exact(&req_bytes(a, "nonce")?, "nonce")?;
             let target = match (opt_str(a, "their_bundle_json"), opt_str(a, "context")) {
-                (Some(b), Some(ctx)) => Some((
-                    serde_json::from_str::<PublicBundle>(b).map_err(d_json)?,
-                    ctx.to_string(),
-                )),
+                (Some(b), Some(ctx)) => Some((from_json::<PublicBundle>(b)?, ctx.to_string())),
                 _ => None,
             };
             let s = get_session_mut(h, req_u32(a, "handle")?)?;
@@ -1588,7 +1610,7 @@ fn dispatch_session(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededR
 
         "peer_identity" => Ok(
             match get_session(h, req_u32(a, "handle")?)?.peer_identity() {
-                Some(fp) => to_val_json(&fp).unwrap_or(Value::Null),
+                Some(fp) => fp_val(fp.clone()),
                 None => Value::Null,
             },
         ),
@@ -1664,7 +1686,7 @@ fn dispatch_session(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededR
             ]))
         }
 
-        _ => Err(format!("unknown op: session_{sub}")),
+        _ => Err(msg2("unknown op: session_", sub)),
     }
 }
 
@@ -1711,13 +1733,13 @@ fn dispatch_identity(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut Seeded
 
         "mldsa_pub" => Ok(b64(get_identity(h, req_u32(a, "handle")?)?.mldsa_pub())),
 
-        "fingerprint" => to_val_json(
-            &get_identity(h, req_u32(a, "handle")?)?.fingerprint(),
-        ),
+        "fingerprint" => Ok(fp_val(
+            get_identity(h, req_u32(a, "handle")?)?.fingerprint(),
+        )),
 
-        "effective_fingerprint" => to_val_json(
-            &get_identity(h, req_u32(a, "handle")?)?.effective_fingerprint(),
-        ),
+        "effective_fingerprint" => Ok(fp_val(
+            get_identity(h, req_u32(a, "handle")?)?.effective_fingerprint(),
+        )),
 
         "delegation" => Ok(match get_identity(h, req_u32(a, "handle")?)?.delegation() {
             Some(c) => c.to_value(),
@@ -1757,7 +1779,7 @@ fn dispatch_identity(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut Seeded
                     req_u32(a, "capabilities")?,
                     rng,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(d_core)?;
             Ok(cert.to_value())
         }
 
@@ -1775,19 +1797,14 @@ fn dispatch_identity(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut Seeded
                     req_u64(a, "min_valid_serial")?,
                     rng,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(d_core)?;
             Ok(tomb.to_value())
         }
 
         "assert_for_room" => {
             let c = get_cfg(h, req_u32(a, "config")?)?;
             let id = get_identity(h, req_u32(a, "handle")?)?;
-            let rk_bytes = Zeroizing::new(
-                URL_SAFE_NO_PAD
-                    .decode(req_str(a, "rk_b64url")?)
-                    .map_err(|e| format!("bad rk_b64url: {e}"))?,
-            );
-            let rk: [u8; XWING_PUB_LEN] = exact(&rk_bytes, "rk_b64url")?;
+            let rk = parse_rk_b64url(a)?;
             let assertion = id
                 .assert_for_room(&c, req_str(a, "room_id")?, req_str(a, "peer_id")?, &rk, rng)
                 .map_err(d_core)?;
@@ -1797,12 +1814,7 @@ fn dispatch_identity(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut Seeded
         "assert_deterministic" => {
             let c = get_cfg(h, req_u32(a, "config")?)?;
             let id = get_identity(h, req_u32(a, "handle")?)?;
-            let rk_bytes = Zeroizing::new(
-                URL_SAFE_NO_PAD
-                    .decode(req_str(a, "rk_b64url")?)
-                    .map_err(|e| format!("bad rk_b64url: {e}"))?,
-            );
-            let rk: [u8; XWING_PUB_LEN] = exact(&rk_bytes, "rk_b64url")?;
+            let rk = parse_rk_b64url(a)?;
             let ss: [u8; 32] = exact(&req_bytes(a, "mldsa_sign_seed")?, "mldsa_sign_seed")?;
             let assertion = id
                 .assert_for_room_deterministic(
@@ -1841,7 +1853,7 @@ fn dispatch_identity(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut Seeded
             Ok(to_val_json(&bid)?)
         }
 
-        _ => Err(format!("unknown op: identity_{sub}")),
+        _ => Err(msg2("unknown op: identity_", sub)),
     }
 }
 
@@ -1935,7 +1947,7 @@ fn dispatch_revocations(h: &mut HandleTable, sub: &str, a: &Value) -> Result<Val
             get_revocations(h, req_u32(a, "handle")?)?.min_valid_serial(req_str(a, "root_fp_hex")?)
         )),
 
-        _ => Err(format!("unknown op: revocations_{sub}")),
+        _ => Err(msg2("unknown op: revocations_", sub)),
     }
 }
 
@@ -2103,7 +2115,7 @@ fn dispatch_mailbox(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededR
             Ok(Value::Null)
         }
 
-        _ => Err(format!("unknown op: mailbox_{sub}")),
+        _ => Err(msg2("unknown op: mailbox_", sub)),
     }
 }
 
@@ -2262,7 +2274,7 @@ fn dispatch_sframe(h: &mut HandleTable, sub: &str, a: &Value) -> Result<Value, S
             Ok(Value::Null)
         }
 
-        _ => Err(format!("unknown op: sframe_{sub}")),
+        _ => Err(msg2("unknown op: sframe_", sub)),
     }
 }
 
@@ -2382,15 +2394,14 @@ fn dispatch_blob(sub: &str, a: &Value, rng: &mut SeededRng) -> Result<Value, Str
             let chunk_size = req_u32(a, "chunk_size")?;
             let total_size = req_u64(a, "total_size")?;
             let merkle_root_b64 = req_str(a, "merkle_root")?;
-            let chunk_cids: Vec<String> =
-                serde_json::from_str(req_str(a, "chunk_cids_json")?).map_err(d_json)?;
+            let chunk_cids: Vec<String> = from_json(req_str(a, "chunk_cids_json")?)?;
             Ok(Value::String(
                 canonical_manifest_cid(chunk_size, total_size, merkle_root_b64, &chunk_cids)
                     .map_err(d_core)?,
             ))
         }
 
-        _ => Err(format!("unknown op: blob_{sub}")),
+        _ => Err(msg2("unknown op: blob_", sub)),
     }
 }
 
@@ -2410,9 +2421,7 @@ fn dispatch_bundle(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededRn
 
         "public_json" => {
             let bid = match opt_str(a, "bundle_id_json") {
-                Some(s) => {
-                    Some(serde_json::from_str::<BundleIdentity>(s).map_err(d_json)?)
-                }
+                Some(s) => Some(from_json::<BundleIdentity>(s)?),
                 None => None,
             };
             let pb = get_bundle(h, req_u32(a, "handle")?)?.public_bundle(bid);
@@ -2421,9 +2430,7 @@ fn dispatch_bundle(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededRn
 
         "public_b64url" => {
             let bid = match opt_str(a, "bundle_id_json") {
-                Some(s) => {
-                    Some(serde_json::from_str::<BundleIdentity>(s).map_err(d_json)?)
-                }
+                Some(s) => Some(from_json::<BundleIdentity>(s)?),
                 None => None,
             };
             let pb = get_bundle(h, req_u32(a, "handle")?)?.public_bundle(bid);
@@ -2475,7 +2482,7 @@ fn dispatch_bundle(h: &mut HandleTable, sub: &str, a: &Value, rng: &mut SeededRn
             Ok(to_val_json(&bid)?)
         }
 
-        _ => Err(format!("unknown op: bundle_{sub}")),
+        _ => Err(msg2("unknown op: bundle_", sub)),
     }
 }
 
@@ -2508,7 +2515,7 @@ fn dispatch_skey(h: &mut HandleTable, sub: &str, a: &Value) -> Result<Value, Str
                     &es,
                     &iv,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(d_core)?;
             Ok(to_val_json(&msg)?)
         }
 
@@ -2543,8 +2550,7 @@ fn dispatch_skey(h: &mut HandleTable, sub: &str, a: &Value) -> Result<Value, Str
         "in_unwrap" => {
             let c = get_cfg(h, req_u32(a, "config")?)?;
             let kem = get_kem_ref(h, req_u32(a, "kem")?)?;
-            let msg: SkeyMessage =
-                serde_json::from_str(req_str(a, "skey_json")?).map_err(d_json)?;
+            let msg: SkeyMessage = from_json(req_str(a, "skey_json")?)?;
             let Some(inner) = unwrap_skey(
                 &c,
                 req_str(a, "room_id")?,
@@ -2597,7 +2603,7 @@ fn dispatch_skey(h: &mut HandleTable, sub: &str, a: &Value) -> Result<Value, Str
 
         "in_install_update" => {
             let c = get_cfg(h, req_u32(a, "config")?)?;
-            let Ok(msg) = serde_json::from_str::<SkeyMessage>(req_str(a, "skey_json")?) else {
+            let Ok(msg) = from_json::<SkeyMessage>(req_str(a, "skey_json")?) else {
                 return Ok(Value::Bool(false));
             };
             let incoming = {
@@ -2620,7 +2626,7 @@ fn dispatch_skey(h: &mut HandleTable, sub: &str, a: &Value) -> Result<Value, Str
             Ok(Value::Bool(inn.install_update(incoming)))
         }
 
-        _ => Err(format!("unknown op: skey_{sub}")),
+        _ => Err(msg2("unknown op: skey_", sub)),
     }
 }
 
@@ -2869,25 +2875,24 @@ fn dispatch_misc(
 
         "reassembler_push" => {
             let now_ms = req_u64(a, "now_ms")?;
-            let msg: ChunkMessage =
-                serde_json::from_str(req_str(a, "chunk_json")?).map_err(d_json)?;
+            let msg: ChunkMessage = from_json(req_str(a, "chunk_json")?)?;
             let Some(Handle::Reassembler(re)) = h.items.get_mut(&req_u32(a, "handle")?) else {
                 return Err(inv_handle("reassembler"));
             };
             Ok(match re.push(now_ms, &msg) {
-                ChunkResult::Pending => json!({ "status": "pending" }),
-                ChunkResult::DuplicateIgnored => json!({ "status": "duplicate" }),
-                ChunkResult::Complete { id, enc, payload } => json!({
-                    "status": "complete",
-                    "id": id,
-                    "enc": enc.as_str(),
-                    "payload_b64": STANDARD.encode(payload),
-                }),
-                ChunkResult::Dropped { id, reason } => json!({
-                    "status": "dropped",
-                    "id": id,
-                    "reason": drop_reason_str(reason),
-                }),
+                ChunkResult::Pending => make_obj(&mut [("status", vs("pending"))]),
+                ChunkResult::DuplicateIgnored => make_obj(&mut [("status", vs("duplicate"))]),
+                ChunkResult::Complete { id, enc, payload } => make_obj(&mut [
+                    ("status", vs("complete")),
+                    ("id", Value::String(id)),
+                    ("enc", vs(enc.as_str())),
+                    ("payload_b64", b64(&payload)),
+                ]),
+                ChunkResult::Dropped { id, reason } => make_obj(&mut [
+                    ("status", vs("dropped")),
+                    ("id", Value::String(id)),
+                    ("reason", vs(drop_reason_str(reason))),
+                ]),
             })
         }
 
@@ -2899,7 +2904,10 @@ fn dispatch_misc(
             let dropped: Vec<Value> = re
                 .expire(now_ms)
                 .into_iter()
-                .map(|(id, r)| json!({ "id": id, "reason": drop_reason_str(r) }))
+                .map(|(id, r)| make_obj(&mut [
+                    ("id", Value::String(id)),
+                    ("reason", vs(drop_reason_str(r))),
+                ]))
                 .collect();
             Ok(Value::Array(dropped))
         }
@@ -2988,29 +2996,20 @@ fn dispatch_misc(
                 return Ok(Value::Null);
             };
             Ok(match verify_revocation_tombstone(&c, &tomb) {
-                Some(fp) => to_val_json(&fp).unwrap_or(Value::Null),
+                Some(fp) => fp_val(fp),
                 None => Value::Null,
             })
         }
 
         "verify_identity_assertion_at" => {
             let c = get_cfg(h, req_u32(a, "config")?)?;
-            let rk_bytes = Zeroizing::new(
-                URL_SAFE_NO_PAD
-                    .decode(req_str(a, "rk_b64url")?)
-                    .map_err(|e| format!("bad rk_b64url: {e}"))?,
-            );
-            let rk: [u8; XWING_PUB_LEN] = exact(&rk_bytes, "rk_b64url")?;
-            let Ok(assertion) =
-                serde_json::from_str::<IdentityAssertion>(req_str(a, "assertion_json")?)
+            let rk = parse_rk_b64url(a)?;
+            let Ok(assertion) = from_json::<IdentityAssertion>(req_str(a, "assertion_json")?)
             else {
                 return Ok(Value::Null);
             };
             let now = Some(req_u64(a, "now_unix_s")?);
-            let rev = match opt_u32(a, "revocations")? {
-                Some(rh) if rh > 0 => Some(get_revocations(h, rh)?),
-                _ => None,
-            };
+            let rev = opt_rev_handle(h, a)?;
             Ok(
                 match verify_identity_assertion_at(
                     &c,
@@ -3021,7 +3020,10 @@ fn dispatch_misc(
                     now,
                     rev,
                 ) {
-                    Some((_, _, fp, del)) => json!({ "identity": fp, "delegation": del }),
+                    Some((_, _, fp, del)) => make_obj(&mut [
+                        ("identity", fp_val(fp)),
+                        ("delegation", del.map_or(Value::Null, |d| d.to_value())),
+                    ]),
                     None => Value::Null,
                 },
             )
@@ -3029,14 +3031,8 @@ fn dispatch_misc(
 
         "verify_identity_assertion" => {
             let c = get_cfg(h, req_u32(a, "config")?)?;
-            let rk_bytes = Zeroizing::new(
-                URL_SAFE_NO_PAD
-                    .decode(req_str(a, "rk_b64url")?)
-                    .map_err(|e| format!("bad rk_b64url: {e}"))?,
-            );
-            let rk: [u8; XWING_PUB_LEN] = exact(&rk_bytes, "rk_b64url")?;
-            let Ok(assertion) =
-                serde_json::from_str::<IdentityAssertion>(req_str(a, "assertion_json")?)
+            let rk = parse_rk_b64url(a)?;
+            let Ok(assertion) = from_json::<IdentityAssertion>(req_str(a, "assertion_json")?)
             else {
                 return Ok(Value::Null);
             };
@@ -3048,7 +3044,7 @@ fn dispatch_misc(
                     &rk,
                     &assertion,
                 ) {
-                    Some(fp) => to_val_json(&fp).unwrap_or(Value::Null),
+                    Some(fp) => fp_val(fp),
                     None => Value::Null,
                 },
             )
@@ -3059,14 +3055,12 @@ fn dispatch_misc(
             let kx: [u8; 32] = exact(&req_bytes(a, "kx")?, "kx")?;
             let xw: [u8; 1216] = exact(&req_bytes(a, "xw")?, "xw")?;
             let mk: [u8; 1568] = exact(&req_bytes(a, "mk")?, "mk")?;
-            let Ok(bid) = serde_json::from_str::<BundleIdentity>(req_str(a, "bundle_id_json")?)
+            let Ok(bid) = from_json::<BundleIdentity>(req_str(a, "bundle_id_json")?)
             else {
                 return Ok(Value::Null);
             };
             Ok(match verify_bundle_identity(&c, &kx, &xw, &mk, &bid) {
-                Some((ed, mldsa)) => {
-                    to_val_json(&fingerprint(&ed, &mldsa)).unwrap_or(Value::Null)
-                }
+                Some((ed, mldsa)) => fp_val(fingerprint(&ed, &mldsa)),
                 None => Value::Null,
             })
         }
@@ -3113,7 +3107,10 @@ fn dispatch_misc(
                 return Ok(Value::Null);
             };
             let sh = h.insert(Handle::Secret(data.secret));
-            Ok(json!({ "secret": sh, "endpoints": data.endpoints }))
+            Ok(make_obj(&mut [
+                ("secret", Value::Number(sh.into())),
+                ("endpoints", Value::Array(data.endpoints.into_iter().map(Value::String).collect())),
+            ]))
         }
 
         "scrubbed_url_without_fragment" => Ok(Value::String(
@@ -3248,6 +3245,6 @@ fn dispatch_misc(
             let _ = get_guard_mut(h, req_u32(a, "handle")?)?;
             Ok(Value::Null)
         }
-        other => Err(format!("unknown op: {other}")),
+        other => Err(msg2("unknown op: ", other)),
     }
 }

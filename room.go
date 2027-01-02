@@ -213,6 +213,11 @@ func (o RoomOptions) resolveEndpoints() ([]RoomEndpoint, error) {
 	return out, nil
 }
 
+type pingProgress struct {
+	pongMode bool
+	val      uint64
+}
+
 type Room struct {
 	RoomID          string
 	PeerID          string
@@ -229,6 +234,8 @@ type Room struct {
 	openSockets           map[int]*wsClient
 	socketOpenedAt        map[int]time.Time
 	pingDeadlines         map[int]time.Time
+	pingArmedAt           map[int]time.Time
+	pingBaseline          map[int]pingProgress
 	wakeProbeActive       map[int]bool
 	probeTimers           map[int]*time.Timer
 	connectingEps         map[int]bool
@@ -264,6 +271,7 @@ type Room struct {
 	outMu                 sync.Mutex
 	outCond               *sync.Cond
 	outQ                  []func()
+	prioQ                 []func()
 	outClosed             bool
 	outDone               chan struct{}
 	rtcIn                 chan map[string]any
@@ -424,6 +432,8 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 		openSockets:       make(map[int]*wsClient),
 		socketOpenedAt:    make(map[int]time.Time),
 		pingDeadlines:     make(map[int]time.Time),
+		pingArmedAt:       make(map[int]time.Time),
+		pingBaseline:      make(map[int]pingProgress),
 		wakeProbeActive:   make(map[int]bool),
 		probeTimers:       make(map[int]*time.Timer),
 		connectingEps:     make(map[int]bool),
@@ -534,6 +544,8 @@ func ConnectRoom(ctx context.Context, opts RoomOptions) (*Room, error) {
 				if sendErr := ws.SendText(string(joinBytes)); sendErr != nil {
 					_ = ws.Close()
 					err = sendErr
+				} else {
+					_ = ws.EnqueuePing(false)
 				}
 			}
 			outcomes <- dialOutcome{idx: i, gen: g, ws: ws, err: err}
@@ -769,23 +781,40 @@ func (r *Room) enqueueOut(fns []func()) {
 	r.outMu.Unlock()
 }
 
+func (r *Room) enqueuePriorityOut(fn func()) {
+	r.outMu.Lock()
+	if r.outClosed || len(r.prioQ) >= 64 {
+		r.outMu.Unlock()
+		return
+	}
+	r.prioQ = append(r.prioQ, fn)
+	r.outCond.Signal()
+	r.outMu.Unlock()
+}
+
 func (r *Room) outLoop() {
 	defer close(r.outDone)
 	for {
 		r.outMu.Lock()
-		for len(r.outQ) == 0 && !r.outClosed {
+		for len(r.prioQ) == 0 && len(r.outQ) == 0 && !r.outClosed {
 			r.outCond.Wait()
 		}
-		if len(r.outQ) == 0 && r.outClosed {
+		if len(r.prioQ) == 0 && len(r.outQ) == 0 && r.outClosed {
 			r.outMu.Unlock()
 			return
 		}
-		batch := r.outQ
-		r.outQ = nil
-		r.outMu.Unlock()
-		for _, fn := range batch {
-			fn()
+		var fn func()
+		if len(r.prioQ) > 0 {
+			fn = r.prioQ[0]
+			r.prioQ[0] = nil
+			r.prioQ = r.prioQ[1:]
+		} else {
+			fn = r.outQ[0]
+			r.outQ[0] = nil
+			r.outQ = r.outQ[1:]
 		}
+		r.outMu.Unlock()
+		fn()
 	}
 }
 
@@ -1063,12 +1092,15 @@ func (r *Room) attemptReconnect(idx int) {
 		_ = ws.Close()
 		return
 	}
+	_ = ws.EnqueuePing(false)
 	r.emitJoinedStatus()
 	go r.readLoop(idx, ws)
 }
 
 func (r *Room) clearPingStateLocked(idx int) {
 	delete(r.pingDeadlines, idx)
+	delete(r.pingArmedAt, idx)
+	delete(r.pingBaseline, idx)
 	delete(r.wakeProbeActive, idx)
 	if tm := r.probeTimers[idx]; tm != nil {
 		tm.Stop()
@@ -1082,12 +1114,18 @@ func (r *Room) armPingDeadline(idx int, ws *wsClient, isWakeProbe bool) {
 		r.mu.Unlock()
 		return
 	}
+	now := time.Now()
 	timeout := r.pingTimeout
 	if isWakeProbe {
 		timeout = r.wakeProbeTimeout
 		r.wakeProbeActive[idx] = true
 	}
-	newDeadline := time.Now().Add(timeout)
+	if _, ok := r.pingArmedAt[idx]; !ok {
+		r.pingArmedAt[idx] = now
+		pm, pv := ws.ProgressSnapshot()
+		r.pingBaseline[idx] = pingProgress{pongMode: pm, val: pv}
+	}
+	newDeadline := now.Add(timeout)
 	if existing, ok := r.pingDeadlines[idx]; ok && !newDeadline.Before(existing) {
 		r.mu.Unlock()
 		return
@@ -1096,28 +1134,57 @@ func (r *Room) armPingDeadline(idx int, ws *wsClient, isWakeProbe bool) {
 	if old := r.probeTimers[idx]; old != nil {
 		old.Stop()
 	}
-	var tm *time.Timer
-	tm = time.AfterFunc(timeout, func() {
-		r.mu.Lock()
-		if r.probeTimers[idx] != tm {
+	var schedule func(wait time.Duration)
+	schedule = func(wait time.Duration) {
+		var tm *time.Timer
+		tm = time.AfterFunc(wait, func() {
+			r.mu.Lock()
+			if r.probeTimers[idx] != tm {
+				r.mu.Unlock()
+				return
+			}
+			delete(r.probeTimers, idx)
+			if r.closed || r.openSockets[idx] != ws {
+				r.mu.Unlock()
+				return
+			}
+			if _, ok := r.pingDeadlines[idx]; !ok {
+				r.mu.Unlock()
+				return
+			}
+			wasWake := r.wakeProbeActive[idx]
+			now2 := time.Now()
+			armedAt, hasArmed := r.pingArmedAt[idx]
+			if !hasArmed {
+				armedAt = now2
+			}
+			const maxExt = 30 * time.Second
+			elapsed := now2.Sub(armedAt)
+			pm, pv := ws.ProgressSnapshot()
+			base := r.pingBaseline[idx]
+			progressed := (pm != base.pongMode && elapsed < maxExt) || (pm == base.pongMode && pv > base.val)
+			if progressed && elapsed < maxExt {
+				r.pingBaseline[idx] = pingProgress{pongMode: pm, val: pv}
+				win := r.pingTimeout
+				if wasWake {
+					win = r.wakeProbeTimeout
+				}
+				rem := maxExt - elapsed
+				if win > rem {
+					win = rem
+				}
+				r.pingDeadlines[idx] = now2.Add(win)
+				schedule(win)
+				r.mu.Unlock()
+				return
+			}
+			r.clearPingStateLocked(idx)
 			r.mu.Unlock()
-			return
-		}
-		delete(r.probeTimers, idx)
-		if r.closed || r.openSockets[idx] != ws {
-			r.mu.Unlock()
-			return
-		}
-		if _, ok := r.pingDeadlines[idx]; !ok {
-			r.mu.Unlock()
-			return
-		}
-		wasWake := r.wakeProbeActive[idx]
-		r.clearPingStateLocked(idx)
-		r.mu.Unlock()
-		r.handleEndpointClosedMode(idx, ws, wasWake)
-	})
-	r.probeTimers[idx] = tm
+			r.handleEndpointClosedMode(idx, ws, wasWake)
+		})
+		r.probeTimers[idx] = tm
+	}
+	schedule(timeout)
 	r.mu.Unlock()
 }
 
@@ -1190,10 +1257,10 @@ func (r *Room) Wake() {
 		r.syncRoster()
 	}
 	for _, se := range live {
-		if err := se.ws.SendText(`{"t":"ping"}`); err != nil {
-			r.handleEndpointClosedMode(se.idx, se.ws, true)
-		} else {
-			r.armPingDeadline(se.idx, se.ws, true)
+		idx, ws := se.idx, se.ws
+		r.armPingDeadline(idx, ws, true)
+		if err := ws.EnqueuePing(true); err != nil {
+			r.handleEndpointClosedMode(idx, ws, true)
 		}
 	}
 	for _, idx := range reconnectIdxs {
@@ -1348,10 +1415,9 @@ func (r *Room) tickLoop() {
 				}
 				r.mu.Unlock()
 				for idx, ws := range socks {
-					if err := ws.SendText(`{"t":"ping"}`); err != nil {
+					r.armPingDeadline(idx, ws, false)
+					if err := ws.EnqueuePing(false); err != nil {
 						r.handleEndpointClosed(idx, ws)
-					} else {
-						r.armPingDeadline(idx, ws, false)
 					}
 				}
 			}
@@ -1376,21 +1442,50 @@ func (r *Room) handleWsText(idx int, raw string, wsRef *wsClient) {
 	}
 	code, _ := msg["code"].(string)
 	isRateLimitedErr := t == "error" && (code == "rate-limited" || code == "app-rate-limited")
+	if t == "pong" {
+		targetWs := wsRef
+		r.mu.Lock()
+		if r.closed || (wsRef != nil && r.openSockets[idx] != wsRef) {
+			r.mu.Unlock()
+			return
+		}
+		if targetWs == nil {
+			targetWs = r.openSockets[idx]
+		}
+		r.mu.Unlock()
+		satisfiedWake := true
+		if targetWs != nil {
+			satisfiedWake = targetWs.OnPong()
+		}
+		r.mu.Lock()
+		if !r.closed && (wsRef == nil || r.openSockets[idx] == wsRef) {
+			if satisfiedWake || !r.wakeProbeActive[idx] {
+				r.clearPingStateLocked(idx)
+			}
+			r.reconnectAttempts[idx] = 0
+		}
+		r.mu.Unlock()
+		return
+	}
 	r.mu.Lock()
 	if r.closed || (wsRef != nil && r.openSockets[idx] != wsRef) {
 		r.mu.Unlock()
 		return
 	}
-	if !r.wakeProbeActive[idx] || t == "pong" || isRateLimitedErr {
+	if isRateLimitedErr {
+		targetWs := r.openSockets[idx]
 		r.clearPingStateLocked(idx)
-	}
-	r.mu.Unlock()
-	switch t {
-	case "pong":
-		r.mu.Lock()
-		r.reconnectAttempts[idx] = 0
 		r.mu.Unlock()
-		return
+		if targetWs != nil {
+			targetWs.OnRateLimited()
+		}
+	} else {
+		if !r.wakeProbeActive[idx] {
+			r.clearPingStateLocked(idx)
+		}
+		r.mu.Unlock()
+	}
+	switch t {
 	case "error":
 		code, _ := msg["code"].(string)
 		if code == "" {
@@ -1636,7 +1731,7 @@ func (r *Room) dispatchCmdsLocked(raw json.RawMessage, deferred *[]func(), event
 			// Defer socket writes outside feedMu so a stalled operator cannot freeze the engine.
 			*deferred = append(*deferred, func() {
 				for idx, ws := range socks {
-					if err := ws.SendText(frameStr); err != nil {
+					if err := ws.EnqueueData(frameStr); err != nil {
 						go r.handleEndpointClosed(idx, ws)
 					}
 				}

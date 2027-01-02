@@ -22,13 +22,310 @@ import (
 const (
 	maxWSHeaderBytes  = 16384
 	maxWSMessageBytes = 1048576
+	wsPacePingStride  = uint64(32768)
+	wsPaceWindowMax   = uint64(65536)
 )
 
+type wsPendingPing struct {
+	target uint64
+	isWake bool
+}
+
 type wsClient struct {
-	conn   net.Conn
-	br     *bufio.Reader
-	wmu    sync.Mutex
-	closed atomic.Bool
+	conn              net.Conn
+	br                *bufio.Reader
+	wmu               sync.Mutex
+	closed            atomic.Bool
+	lastDataWriteNano atomic.Int64
+
+	pmu              sync.Mutex
+	pcond            *sync.Cond
+	pacerStarted     bool
+	pacerClosed      bool
+	pongSupported    bool
+	pongGraceChecked bool
+	wakePingWritten  bool
+	rlWaiting        bool
+	rlProbeSent      bool
+	rlProbePending   bool
+	rlGen            uint64
+	graceTimerArmed  bool
+	totalDataWritten uint64
+	ackedDataBytes   uint64
+	lastPingTarget   uint64
+	pendingPings     []wsPendingPing
+	prioPings        []bool
+	dataQ            []string
+}
+
+func (w *wsClient) LastDataWriteNano() int64 {
+	return w.lastDataWriteNano.Load()
+}
+
+func (w *wsClient) pushPendingPingLocked(target uint64, isWake bool) {
+	if len(w.pendingPings) >= 128 {
+		w.pendingPings = w.pendingPings[1:]
+	}
+	w.pendingPings = append(w.pendingPings, wsPendingPing{target: target, isWake: isWake})
+	w.lastPingTarget = target
+}
+
+func (w *wsClient) ensurePacer() {
+	w.pmu.Lock()
+	if w.pacerStarted {
+		w.pmu.Unlock()
+		return
+	}
+	w.pacerStarted = true
+	if w.pcond == nil {
+		w.pcond = sync.NewCond(&w.pmu)
+	}
+	w.pmu.Unlock()
+	go w.pacerLoop()
+}
+
+func (w *wsClient) pacerLoop() {
+	for {
+		w.pmu.Lock()
+		for {
+			if w.pacerClosed || w.closed.Load() {
+				w.pmu.Unlock()
+				return
+			}
+			if len(w.prioPings) > 0 {
+				isWake := w.prioPings[0]
+				w.prioPings = w.prioPings[1:]
+				if w.rlWaiting {
+					w.rlProbeSent = true
+					if isWake {
+						w.wakePingWritten = true
+					}
+				} else {
+					w.pushPendingPingLocked(w.totalDataWritten, isWake)
+					if isWake {
+						w.wakePingWritten = true
+					}
+				}
+				w.pmu.Unlock()
+				if err := w.sendFrameTracked(0x01, []byte(`{"t":"ping"}`), false); err != nil {
+					_ = w.Close()
+					return
+				}
+				w.pmu.Lock()
+				continue
+			}
+			if w.rlProbePending {
+				w.rlProbePending = false
+				if w.rlWaiting {
+					w.rlProbeSent = true
+					gen := w.rlGen
+					w.pmu.Unlock()
+					if err := w.sendFrameTracked(0x01, []byte(`{"t":"ping"}`), false); err != nil {
+						_ = w.Close()
+						return
+					}
+					w.scheduleRlProbe(gen, 500*time.Millisecond)
+					w.pmu.Lock()
+					continue
+				}
+			}
+			if len(w.dataQ) > 0 && !w.rlWaiting {
+				inFlight := uint64(0)
+				if w.totalDataWritten > w.ackedDataBytes {
+					inFlight = w.totalDataWritten - w.ackedDataBytes
+				}
+				if inFlight < wsPaceWindowMax || (w.pongGraceChecked && !w.pongSupported) {
+					msg := w.dataQ[0]
+					w.dataQ[0] = ""
+					w.dataQ = w.dataQ[1:]
+					if len(w.dataQ) == 0 {
+						w.dataQ = nil
+					}
+					w.pmu.Unlock()
+					if err := w.sendFrameTracked(0x01, []byte(msg), true); err != nil {
+						_ = w.Close()
+						return
+					}
+					w.pmu.Lock()
+					w.totalDataWritten += uint64(len(msg))
+					needPace := (w.pongSupported || !w.pongGraceChecked) &&
+						w.totalDataWritten >= w.lastPingTarget &&
+						(w.totalDataWritten-w.lastPingTarget) >= wsPacePingStride
+					if needPace {
+						w.pushPendingPingLocked(w.totalDataWritten, false)
+					}
+					w.pmu.Unlock()
+					if needPace {
+						if err := w.sendFrameTracked(0x01, []byte(`{"t":"ping"}`), false); err != nil {
+							_ = w.Close()
+							return
+						}
+					}
+					w.pmu.Lock()
+					continue
+				}
+				if !w.pongSupported && !w.pongGraceChecked && !w.graceTimerArmed {
+					w.graceTimerArmed = true
+					time.AfterFunc(40*time.Millisecond, func() {
+						w.pmu.Lock()
+						w.pongGraceChecked = true
+						if w.pcond != nil {
+							w.pcond.Broadcast()
+						}
+						w.pmu.Unlock()
+					})
+				}
+			}
+			w.pcond.Wait()
+		}
+	}
+}
+
+func (w *wsClient) EnqueueData(text string) error {
+	if w.closed.Load() {
+		return errors.New("ws closed")
+	}
+	w.ensurePacer()
+	w.pmu.Lock()
+	if w.pacerClosed || w.closed.Load() {
+		w.pmu.Unlock()
+		return errors.New("ws closed")
+	}
+	if len(w.dataQ) >= 4096 {
+		w.pmu.Unlock()
+		return errors.New("ws outbound queue full")
+	}
+	w.dataQ = append(w.dataQ, text)
+	w.pcond.Signal()
+	w.pmu.Unlock()
+	return nil
+}
+
+func (w *wsClient) EnqueuePing(isWake bool) error {
+	if w.closed.Load() {
+		return errors.New("ws closed")
+	}
+	w.ensurePacer()
+	w.pmu.Lock()
+	if w.pacerClosed || w.closed.Load() {
+		w.pmu.Unlock()
+		return errors.New("ws closed")
+	}
+	if len(w.prioPings) < 64 {
+		w.prioPings = append(w.prioPings, isWake)
+		w.pcond.Signal()
+	}
+	w.pmu.Unlock()
+	return nil
+}
+
+func (w *wsClient) scheduleRlProbe(gen uint64, delay time.Duration) {
+	time.AfterFunc(delay, func() {
+		w.pmu.Lock()
+		if !w.pacerClosed && !w.closed.Load() && w.rlWaiting && w.rlGen == gen {
+			w.rlProbePending = true
+			if w.pcond != nil {
+				w.pcond.Broadcast()
+			}
+		}
+		w.pmu.Unlock()
+	})
+}
+
+func (w *wsClient) OnPong() bool {
+	w.pmu.Lock()
+	wasPong := w.pongSupported
+	w.pongSupported = true
+	if !wasPong && w.pongGraceChecked {
+		w.pendingPings = nil
+		w.ackedDataBytes = w.totalDataWritten
+		w.lastPingTarget = w.totalDataWritten
+	}
+	satisfiedWake := false
+	if w.rlWaiting {
+		satisfiedWake = w.wakePingWritten || w.rlProbeSent
+		w.wakePingWritten = false
+		if w.rlProbeSent {
+			w.rlWaiting = false
+			w.rlProbeSent = false
+			w.rlProbePending = false
+			w.rlGen++
+			w.pendingPings = nil
+			w.ackedDataBytes = w.totalDataWritten
+			w.lastPingTarget = w.totalDataWritten
+		}
+	} else {
+		if len(w.pendingPings) > 0 {
+			p := w.pendingPings[0]
+			w.pendingPings = w.pendingPings[1:]
+			if p.target > w.ackedDataBytes {
+				w.ackedDataBytes = p.target
+			}
+			satisfiedWake = p.isWake || w.wakePingWritten
+		} else {
+			w.ackedDataBytes = w.totalDataWritten
+			satisfiedWake = true
+		}
+		w.wakePingWritten = false
+	}
+	if w.pcond != nil {
+		w.pcond.Broadcast()
+	}
+	w.pmu.Unlock()
+	return satisfiedWake
+}
+
+func (w *wsClient) OnRateLimited() {
+	w.pmu.Lock()
+	w.pongSupported = true
+	w.pendingPings = nil
+	w.ackedDataBytes = w.totalDataWritten
+	w.lastPingTarget = w.totalDataWritten
+	startProbe := false
+	gen := uint64(0)
+	if !w.rlWaiting {
+		w.rlWaiting = true
+		w.rlProbeSent = false
+		w.rlProbePending = false
+		w.rlGen++
+		gen = w.rlGen
+		startProbe = true
+	}
+	if w.pcond != nil {
+		w.pcond.Broadcast()
+	}
+	w.pmu.Unlock()
+	if startProbe {
+		w.scheduleRlProbe(gen, 250*time.Millisecond)
+	}
+}
+
+func (w *wsClient) ProgressSnapshot() (bool, uint64) {
+	w.pmu.Lock()
+	defer w.pmu.Unlock()
+	if w.pongSupported {
+		return true, w.ackedDataBytes
+	}
+	v := w.lastDataWriteNano.Load()
+	if v < 0 {
+		v = 0
+	}
+	return false, uint64(v)
+}
+
+func (w *wsClient) FlushAndClose(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for !w.closed.Load() && time.Now().Before(deadline) {
+		w.pmu.Lock()
+		empty := len(w.dataQ) == 0 && len(w.prioPings) == 0
+		w.pmu.Unlock()
+		if empty {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = w.SendPriorityPing(`{"t":"leave"}`)
+	return w.Close()
 }
 
 func wsAcceptKey(clientKey string) string {
@@ -186,6 +483,10 @@ func dialWS(ctx context.Context, rawURL, hostHeader, originHeader string, proxy 
 }
 
 func (w *wsClient) sendFrame(opcode byte, payload []byte) error {
+	return w.sendFrameTracked(opcode, payload, false)
+}
+
+func (w *wsClient) sendFrameTracked(opcode byte, payload []byte, isData bool) error {
 	w.wmu.Lock()
 	defer w.wmu.Unlock()
 	if w.closed.Load() {
@@ -213,12 +514,31 @@ func (w *wsClient) sendFrame(opcode byte, payload []byte) error {
 	for i := 0; i < n; i++ {
 		frame[len(hdr)+i] = payload[i] ^ mask[i&3]
 	}
-	_, err := w.conn.Write(frame)
-	return err
+	const chunkBytes = 16384
+	for off := 0; off < len(frame); {
+		end := off + chunkBytes
+		if end > len(frame) {
+			end = len(frame)
+		}
+		_ = w.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		written, err := w.conn.Write(frame[off:end])
+		if written > 0 && isData {
+			w.lastDataWriteNano.Store(time.Now().UnixNano())
+		}
+		if err != nil {
+			return err
+		}
+		off += written
+	}
+	return nil
 }
 
 func (w *wsClient) SendText(text string) error {
-	return w.sendFrame(0x01, []byte(text))
+	return w.sendFrameTracked(0x01, []byte(text), true)
+}
+
+func (w *wsClient) SendPriorityPing(text string) error {
+	return w.sendFrameTracked(0x01, []byte(text), false)
 }
 
 func (w *wsClient) ReadText() (string, error) {
@@ -311,5 +631,13 @@ func (w *wsClient) Close() error {
 	if !w.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	w.pmu.Lock()
+	w.pacerClosed = true
+	w.dataQ = nil
+	w.prioPings = nil
+	if w.pcond != nil {
+		w.pcond.Broadcast()
+	}
+	w.pmu.Unlock()
 	return w.conn.Close()
 }

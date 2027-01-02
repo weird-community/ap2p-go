@@ -1267,3 +1267,212 @@ func TestParitySilentRelayWakeProbeFifoEventsAndDskeyRotation(t *testing.T) {
 	_ = rB3.Close()
 	_ = sec3.Close()
 }
+
+func startZombieThrottleFwd(t *testing.T, targetAddr string) (string, *atomic.Bool, *atomic.Int64, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blackholeFirst atomic.Bool
+	var throttleBps atomic.Int64
+	var mu sync.Mutex
+	var conns []net.Conn
+	var connID atomic.Int64
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			cid := connID.Add(1)
+			go func(client net.Conn, id int64) {
+				up, err := net.Dial("tcp", targetAddr)
+				if err != nil {
+					_ = client.Close()
+					return
+				}
+				mu.Lock()
+				conns = append(conns, client, up)
+				mu.Unlock()
+				done := make(chan struct{}, 2)
+				pump := func(src, dst net.Conn, throttle bool) {
+					buf := make([]byte, 4096)
+					for {
+						n, err := src.Read(buf)
+						if n > 0 && !(id == 1 && blackholeFirst.Load()) {
+							bps := int64(0)
+							if throttle {
+								bps = throttleBps.Load()
+							}
+							off := 0
+							for off < n {
+								step := n - off
+								if bps > 0 && step > 2048 {
+									step = 2048
+								}
+								if _, werr := dst.Write(buf[off : off+step]); werr != nil {
+									done <- struct{}{}
+									return
+								}
+								off += step
+								if bps > 0 {
+									d := time.Duration(step) * time.Second / time.Duration(bps)
+									if d < time.Millisecond {
+										d = time.Millisecond
+									}
+									time.Sleep(d)
+								}
+							}
+						}
+						if err != nil {
+							break
+						}
+					}
+					done <- struct{}{}
+				}
+				go pump(client, up, true)
+				go pump(up, client, false)
+				<-done
+			}(c, cid)
+		}
+	}()
+	closeFn := func() {
+		_ = ln.Close()
+		mu.Lock()
+		list := conns
+		conns = nil
+		mu.Unlock()
+		for _, c := range list {
+			_ = c.Close()
+		}
+	}
+	return "ws://" + ln.Addr().String() + "/ws", &blackholeFirst, &throttleBps, closeFn
+}
+
+func TestParityZombieRelayReconnectAndSlowActiveWake(t *testing.T) {
+	relay := startParityRelay(t, "", false)
+	targetAddr := strings.TrimPrefix(strings.TrimSuffix(relay.url, "/ws"), "ws://")
+	cfg, _ := NewNamespaceConfig("parity-go-v015", "", "")
+	defer func() { _ = cfg.Close() }()
+
+	// A) Zombie-relay silent loss: conn #1 blackholed WITHOUT closing either TCP half.
+	zURL, bhFirst, _, zClose := startZombieThrottleFwd(t, targetAddr)
+	defer zClose()
+	secA, _ := GenerateRoomSecret()
+	fixedA := "000000000000000000000000000000aa"
+	seedA := make([]byte, 32)
+	seedB := make([]byte, 32)
+	for i := range seedA {
+		seedA[i] = 0x31
+		seedB[i] = 0x42
+	}
+	idA, _ := HybridIdentityFromSeed(seedA, cfg)
+	idB, _ := HybridIdentityFromSeed(seedB, cfg)
+	rA, err := ConnectRoom(context.Background(), RoomOptions{
+		Config: cfg, Secret: secA, WsURL: zURL, PeerID: fixedA, Identity: idA,
+		IPPrivacy: IpPrivacyWsOnly, PingTimeout: 10 * time.Second, WakeProbeTimeout: 400 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rB, err := ConnectRoom(context.Background(), RoomOptions{
+		Config: cfg, Secret: secA, WsURL: relay.url, Identity: idB, IPPrivacy: IpPrivacyWsOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sA, sB []RoomEvent
+	waitEvent(t, rA.Events(), &sA, func(e RoomEvent) bool { return e.Type == "peer_verified" && e.PeerID == rB.PeerID }, 4*time.Second)
+	waitEvent(t, rB.Events(), &sB, func(e RoomEvent) bool { return e.Type == "peer_verified" && e.PeerID == fixedA }, 4*time.Second)
+	sA = nil
+	sB = nil
+	bhFirst.Store(true)
+	rA.Wake()
+	waitEvent(t, rB.Events(), &sB, func(e RoomEvent) bool { return e.Type == "peer_left" && e.PeerID == fixedA }, 5*time.Second)
+	waitEvent(t, rB.Events(), &sB, func(e RoomEvent) bool { return e.Type == "peer_verified" && e.PeerID == fixedA }, 5*time.Second)
+	waitEvent(t, rA.Events(), &sA, func(e RoomEvent) bool { return e.Type == "peer_verified" && e.PeerID == rB.PeerID }, 5*time.Second)
+	if err := rA.SendJSONTo(rB.PeerID, map[string]any{"dir": "a->b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rB.SendJSONTo(fixedA, map[string]any{"dir": "b->a"}); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, rB.Events(), &sB, func(e RoomEvent) bool { return e.Type == "message" && strings.Contains(string(e.Payload), "a->b") }, 4*time.Second)
+	waitEvent(t, rA.Events(), &sA, func(e RoomEvent) bool { return e.Type == "message" && strings.Contains(string(e.Payload), "b->a") }, 4*time.Second)
+	_ = rA.Close()
+	_ = rB.Close()
+	_ = secA.Close()
+
+	// B) Slow active link (~125 KB/s): queueing 20 x 30 KB binary frames + Wake() must NOT drop.
+	sURL, _, throttleBps, sClose := startZombieThrottleFwd(t, targetAddr)
+	defer sClose()
+	secB, _ := GenerateRoomSecret()
+	srA, err := ConnectRoom(context.Background(), RoomOptions{
+		Config: cfg, Secret: secB, WsURL: sURL,
+		IPPrivacy: IpPrivacyWsOnly, PingTimeout: 10 * time.Second, WakeProbeTimeout: 1200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srB, err := ConnectRoom(context.Background(), RoomOptions{
+		Config: cfg, Secret: secB, WsURL: relay.url, IPPrivacy: IpPrivacyWsOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ssA, ssB []RoomEvent
+	waitEvent(t, srA.Events(), &ssA, func(e RoomEvent) bool { return e.Type == "peer_verified" && e.PeerID == srB.PeerID }, 4*time.Second)
+	waitEvent(t, srB.Events(), &ssB, func(e RoomEvent) bool { return e.Type == "peer_verified" && e.PeerID == srA.PeerID }, 4*time.Second)
+	throttleBps.Store(125_000)
+	var dropped atomic.Bool
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		for {
+			select {
+			case ev, ok := <-srA.Events():
+				if !ok {
+					return
+				}
+				if ev.Type == "connection_status" && ev.Status != nil && ev.Status.State == "reconnecting" {
+					dropped.Store(true)
+				}
+			case <-time.After(22 * time.Second):
+				return
+			}
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		buf := make([]byte, 30_000)
+		for j := range buf {
+			buf[j] = byte(i)
+		}
+		if err := srA.SendBinaryTo(srB.PeerID, buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(350 * time.Millisecond)
+	srA.Wake()
+	seen := make(map[byte]bool)
+	dl := time.Now().Add(20 * time.Second)
+	for len(seen) < 20 && time.Now().Before(dl) {
+		select {
+		case ev := <-srB.Events():
+			if ev.Type == "binary" && len(ev.Data) == 30_000 {
+				seen[ev.Data[0]] = true
+			}
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if dropped.Load() {
+		t.Fatal("Wake() must NOT drop an active slow socket")
+	}
+	if len(seen) != 20 {
+		t.Fatalf("expected 20/20 30KB binary messages, got %d", len(seen))
+	}
+	_ = srA.Close()
+	_ = srB.Close()
+	_ = secB.Close()
+	<-watchDone
+}
